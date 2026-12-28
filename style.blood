@@ -1,0 +1,249 @@
+namespace bloodfy
+
+priv fn theme_name(name: str) -> str {
+    match name {
+        "light" => "ivory",
+        "dark" => "crimson",
+        "obsidian" | "ivory" | "crimson" | "aurora" | "frost" | "midnight" | "monochrome" | "adaptive" => name.clone(),
+        _ => "obsidian",
+    }
+}
+
+priv fn color_or(custom: str, fallback: str) -> str {
+    let color = color_hex(custom)
+    if color.is_empty() { fallback.clone() } else { color }
+}
+
+priv fn contrast_text(color: str) -> str {
+    let channels: [u64; 3] = [0, 0, 0]
+    for i in 1..7 {
+        let byte = color.byte(i)
+        let digit = if byte <= 57 { byte - 48 } else { byte - 87 }
+        let channel = (i - 1) / 2
+        channels[channel] = channels[channel] * 16 + digit.to_u64()
+    }
+    if 299 * channels[0] + 587 * channels[1] + 114 * channels[2] >= 142000 { "#101116" } else { "#ffffff" }
+}
+
+priv fn panel_opacity(prefs: Preferences) -> u64 {
+    if prefs.opacity != 0 { return std.num.clamp(prefs.opacity, 55, 100) }
+    if prefs.theme == "frost" { 88 } else { 100 }
+}
+
+priv fn adaptive_theme(prefs: Preferences) -> bool {
+    prefs.theme == "adaptive" || prefs.theme == "aurora"
+}
+
+priv fn appearance(prefs: Preferences, cover: str) -> str {
+    let palette = match theme_name(prefs.theme) {
+        "ivory" => ["#e8e5df", "#f9f7f2", "#f0ede7", "#d1ccc3", "#222329", "#635f59", "#6854b2"],
+        "crimson" => ["#111014", "#19171d", "#201c23", "#37303a", "#f5f1f4", "#b2a8b1", "#ff5976"],
+        "aurora" => ["#11151a", "#1a2129", "#202b36", "#324653", "#ecf5f3", "#a5b7c0", "#88dbc2"],
+        "frost" => ["#151e2c", "#233145", "#293a50", "#405673", "#eff7ff", "#aebfd4", "#90d9fc"],
+        "midnight" => ["#0c1220", "#151e32", "#1a2740", "#293958", "#eef2fb", "#9eafcd", "#93b5ff"],
+        "monochrome" => ["#121212", "#202020", "#292929", "#3c3c3c", "#f4f4f4", "#adadad", "#dddddd"],
+        "adaptive" => ["#131219", "#1b1a24", "#252432", "#373648", "#f2f0f7", "#ada9bd", "#b5a0ee"],
+        _ => ["#0c0e12", "#16191f", "#1d222b", "#303743", "#f0f2f6", "#a7afbe", "#c0bbfa"],
+    }
+    let fallback = match prefs.accent {
+        "jade" => if prefs.theme == "ivory" || prefs.theme == "light" { "#097952" } else { "#61e4ad" },
+        "violet" => if prefs.theme == "ivory" || prefs.theme == "light" { "#7445ce" } else { "#b896fa" },
+        "ruby" if prefs.theme == "light" => "#c8294c",
+        _ => palette[6].clone(),
+    }
+    let accent = color_or(prefs.accent_hex, if adaptive_theme(prefs) { color_or(cover, fallback) } else { fallback })
+    let base = color_or(prefs.background_hex, palette[0])
+    let panel = color_or(prefs.panel_hex, palette[1])
+    let text = color_or(prefs.text_hex, palette[4])
+    let opacity = panel_opacity(prefs)
+    let radius = std.num.min(prefs.radius, 24)
+    let font = match prefs.font_face { "serif" => "serif", "mono" => "monospace", _ => "\"Inter\", \"Adwaita Sans\", sans-serif" }
+    let size = std.num.clamp(prefs.font_px, 11, 20)
+    let padding = 7 + std.num.clamp(prefs.density, -2, 2)
+    let stroke = std.num.min(prefs.stroke, 3)
+    let duration = std.num.min(prefs.motion_ms, 420)
+    let alpha = 100 - std.num.min(prefs.motion_strength, 100) * 35 / 100
+    let fade = if alpha == 100 { "1" } else { "0.$alpha" }
+    let ink = contrast_text(accent)
+    let css = """
+        .bloodfy {
+          --bf-accent: $accent;
+          --bf-accent-text: $ink;
+          --bf-background: color-mix(in srgb, $base ${opacity}%, transparent);
+          --bf-panel: color-mix(in srgb, $panel ${opacity}%, transparent);
+          --bf-raised: ${palette[2]};
+          --bf-border: ${palette[3]};
+          --bf-text: $text;
+          --bf-muted: ${palette[5]};
+          --bf-radius: ${radius}px;
+          --bf-pad: ${padding}px;
+          --bf-stroke: ${stroke}px;
+          --bf-motion: ${duration}ms;
+          --bf-route-start: $fade;
+          font-family: $font;
+          font-size: ${size}px;
+          color: var(--bf-text);
+          background-color: var(--bf-background);
+        }
+        """
+    css.push("""
+        window.bloodfy .titlebar { padding: 0; border: none; background: var(--bf-background); box-shadow: none; }
+        .bloodfy label { color: inherit; }
+        .bloodfy .header { padding: 6px 14px 6px 16px; border-bottom: var(--bf-stroke) solid var(--bf-border); }
+        .bloodfy .brand { font-size: 18px; font-weight: 780; letter-spacing: -0.5px; }
+        .bloodfy .shell-body { padding: 8px 10px 0; }
+        .bloodfy .sidebar, .bloodfy .content-panel, .bloodfy .drawer {
+          background: var(--bf-panel); border: var(--bf-stroke) solid var(--bf-border); border-radius: var(--bf-radius);
+        }
+        .bloodfy .sidebar { padding: 10px 7px; }
+        .bloodfy .drawer { padding: 12px; }
+        .bloodfy .page { padding: 22px 24px 26px; }
+        .bloodfy .heading { font-size: 27px; font-weight: 790; letter-spacing: -0.6px; }
+        .bloodfy .subhead { font-size: 17px; font-weight: 730; letter-spacing: -0.22px; }
+        .bloodfy .section { color: var(--bf-muted); font-size: 11px; font-weight: 690; padding: 12px 9px 4px; }
+        .bloodfy .title { font-weight: 680; }
+        .bloodfy .muted, .bloodfy .secondary, .bloodfy .detail, .bloodfy .time { color: var(--bf-muted); }
+        .bloodfy .secondary { font-size: 0.91em; }
+        .bloodfy .detail { font-size: 0.86em; }
+        .bloodfy .time, .bloodfy .mono { font-family: monospace; }
+        .bloodfy .time { font-size: 0.83em; }
+        .bloodfy button {
+          color: var(--bf-text); background: transparent; border: 1px solid transparent;
+          box-shadow: none; text-shadow: none; min-width: 0; min-height: 0;
+          padding: var(--bf-pad) calc(var(--bf-pad) + 4px);
+          border-radius: calc(var(--bf-radius) * 0.72); font-weight: 560;
+          transition: background-color var(--bf-motion) ease, color var(--bf-motion) ease, border-color var(--bf-motion) ease;
+        }
+        .bloodfy button:hover { background-color: var(--bf-raised); }
+        .bloodfy button:active { background-color: color-mix(in srgb, var(--bf-accent) 24%, var(--bf-panel)); }
+        .bloodfy button:disabled { opacity: 0.48; }
+        .bloodfy button:focus-visible, .bloodfy entry:focus-within, .bloodfy textview:focus-within {
+          outline: 2px solid var(--bf-accent); outline-offset: -2px;
+        }
+        .bloodfy .nav { color: var(--bf-muted); padding: var(--bf-pad) 9px; }
+        .bloodfy .nav:hover { color: var(--bf-text); }
+        .bloodfy .sidebar-more { padding: 5px 9px; color: var(--bf-muted); }
+        .bloodfy .nav-artwork { min-width: 26px; min-height: 26px; }
+        .bloodfy .nav-artwork .cover { border-radius: 5px; }
+        .bloodfy .nav.active {
+          color: var(--bf-text); border-left: 2px solid var(--bf-accent);
+          background-color: color-mix(in srgb, var(--bf-accent) 14%, var(--bf-panel)); font-weight: 720;
+        }
+        .bloodfy button.icon { padding: var(--bf-pad); color: var(--bf-muted); }
+        .bloodfy button.icon:hover { color: var(--bf-text); }
+        .bloodfy .active, .bloodfy button.active, .bloodfy button.active:hover { color: var(--bf-accent); }
+        .bloodfy button.primary, .bloodfy button.icon.play {
+          background: var(--bf-accent); color: var(--bf-accent-text); font-weight: 740;
+        }
+        .bloodfy button.primary:hover, .bloodfy button.icon.play:hover {
+          background: color-mix(in srgb, var(--bf-accent) 87%, var(--bf-text));
+        }
+        .bloodfy button.soft, .bloodfy button.ghost {
+          background: var(--bf-raised); border-color: var(--bf-border);
+        }
+        .bloodfy button.soft:hover, .bloodfy button.ghost:hover {
+          background: color-mix(in srgb, var(--bf-raised) 78%, var(--bf-text));
+        }
+        .bloodfy button.soft.active { border-color: var(--bf-accent); }
+        .bloodfy button.danger { color: #ff7a89; }
+        .bloodfy .small { font-size: 0.88em; }
+        .bloodfy .tight { padding: 4px; }
+        .bloodfy .notice { padding: 6px 16px; background: color-mix(in srgb, var(--bf-accent) 15%, var(--bf-panel)); }
+        .bloodfy entry, .bloodfy textview, .bloodfy textview text {
+          color: var(--bf-text); caret-color: var(--bf-accent); background: var(--bf-raised);
+          border: var(--bf-stroke) solid var(--bf-border); border-radius: calc(var(--bf-radius) * 0.72); box-shadow: none;
+        }
+        .bloodfy entry { padding: 5px 11px; min-height: 26px; }
+        .bloodfy entry image, .bloodfy entry placeholder { color: var(--bf-muted); }
+        .bloodfy entry image { margin-right: 7px; }
+        .bloodfy entry selection, .bloodfy textview selection { color: var(--bf-accent-text); background-color: var(--bf-accent); }
+        .bloodfy .spotlight, .bloodfy .card, .bloodfy button.tile {
+          border: var(--bf-stroke) solid var(--bf-border); border-radius: var(--bf-radius);
+        }
+        .bloodfy .spotlight {
+          background: linear-gradient(112deg, var(--bf-raised), color-mix(in srgb, var(--bf-accent) 12%, var(--bf-panel)));
+          padding: 18px;
+        }
+        .bloodfy .spotlight-copy { padding: 8px; }
+        .bloodfy .spotlight-title { font-size: 32px; font-weight: 800; letter-spacing: -0.8px; }
+        .bloodfy .spotlight-meta { color: var(--bf-muted); }
+        .bloodfy .card { padding: 15px; background: var(--bf-panel); }
+        .bloodfy button.tile { padding: 11px; background: var(--bf-panel); }
+        .bloodfy button.tile:hover { background: var(--bf-raised); }
+        .bloodfy .tile-icon { padding: 8px; border-radius: calc(var(--bf-radius) * 0.72); }
+        .bloodfy .ruby, .bloodfy .plum, .bloodfy .blue, .bloodfy .mint {
+          color: var(--bf-accent); background: color-mix(in srgb, var(--bf-accent) 14%, var(--bf-panel));
+        }
+        .bloodfy .cover { border-radius: calc(var(--bf-radius) * 0.8); }
+        .bloodfy .track { padding: 2px 5px; border-radius: calc(var(--bf-radius) * 0.72); }
+        .bloodfy .track:hover { background: var(--bf-raised); }
+        .bloodfy .track.playing { background: color-mix(in srgb, var(--bf-accent) 12%, var(--bf-panel)); }
+        .bloodfy .track button.track-main { padding: 3px; }
+        .bloodfy .track button.track-main:hover { background: transparent; }
+        .bloodfy .deck {
+          margin: 8px 10px 10px; padding: 8px 12px; border: var(--bf-stroke) solid var(--bf-border);
+          border-radius: var(--bf-radius); background: var(--bf-panel);
+        }
+        .bloodfy .deck-track, .bloodfy .deck-tools { padding: 0 1px; }
+        .bloodfy button.icon.play { padding: 11px; border-radius: var(--bf-radius); }
+        .bloodfy scale { min-height: 12px; padding: 3px 5px; }
+        .bloodfy scale trough { background: var(--bf-raised); border: 0; min-height: 4px; min-width: 4px; border-radius: 3px; }
+        .bloodfy scale highlight { background: var(--bf-accent); border-radius: 3px; }
+        .bloodfy scale slider { min-width: 10px; min-height: 10px; margin: -4px; background: var(--bf-text); border-radius: 15px; border: 0; box-shadow: none; }
+        .bloodfy .lyric-sheet { padding: 6px 0 20px; }
+        .bloodfy .lyric-line { padding: 8px 10px; }
+        .bloodfy .big-lyric { font-size: 1.4em; font-weight: 560; opacity: 0.74; }
+        .bloodfy .lyric-line.active .big-lyric { opacity: 1; font-weight: 740; }
+        .bloodfy .status-dot { color: var(--bf-accent); }
+        .bloodfy .separator { background: var(--bf-border); }
+        .bloodfy popover contents {
+          background: var(--bf-panel); color: var(--bf-text); border: var(--bf-stroke) solid var(--bf-border);
+          border-radius: var(--bf-radius); padding: 5px;
+        }
+        .bloodfy .context-button > button { padding: var(--bf-pad); color: var(--bf-muted); }
+        .bloodfy .context-list { padding: 3px; }
+        .bloodfy .context-action { padding: 7px 10px; }
+        .bloodfy .spotlight-art { padding: 4px; }
+        .bloodfy .spotlight-actions, .bloodfy .library-toolbar { margin-top: 3px; }
+        .bloodfy .library-list { padding: 2px 0; }
+        .bloodfy .nav-footer { padding-top: 6px; border-top: var(--bf-stroke) solid var(--bf-border); }
+        .bloodfy scrollbar slider { background: var(--bf-muted); min-width: 5px; }
+        .bloodfy paned > separator { min-width: 7px; background: transparent; }
+        @keyframes route-in-a { from { opacity: var(--bf-route-start); } to { opacity: 1; } }
+        @keyframes route-in-b { from { opacity: var(--bf-route-start); } to { opacity: 1; } }
+        .bloodfy .route-enter-a { animation: route-in-a var(--bf-motion) ease-out; }
+        .bloodfy .route-enter-b { animation: route-in-b var(--bf-motion) ease-out; }
+        @media (prefers-reduced-motion: reduce) {
+          .bloodfy { --bf-motion: 0ms; }
+        }
+        """)
+    css
+}
+
+priv fn apply_theme(provider: u64, prefs: Preferences, cover: str) needs { Gtk } {
+    let css = appearance(prefs, cover)
+    css.push("\n${selected_theme_css(prefs)}")
+    provide { std.mem.Arena } {
+        Gtk.load_css(provider, std.ffi.CStr.from_str(css) ?? c"")
+    }
+}
+
+priv fn style_window(provider: u64, prefs: Preferences) needs { Gtk } {
+    apply_theme(provider, prefs, "")
+}
+
+priv fn refresh_style(app: App) needs { Gtk } {
+    apply_theme(app.ui.provider, app.session.preferences, app.cover_color)
+}
+
+priv fn refresh_cover_style(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform, std.Unsafe } {
+    if !adaptive_theme(app.session.preferences) { return }
+    let path = art_path(mut app, bus, app.player.track, true)
+    if path == app.cover_style_path { return }
+    app.cover_style_path = path.clone()
+    let color = if path.is_empty() { "" } else { cover_accent(path) }
+    if color != app.cover_color {
+        app.cover_color = color
+        refresh_style(app)
+    }
+}

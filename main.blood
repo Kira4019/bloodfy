@@ -1,0 +1,107 @@
+namespace bloodfy
+
+priv fn next_ui_delay(app: App, now: u64) -> u32 {
+    let due = app.last_audio + 155
+    if app.lyric_scrolling { due = std.num.min(due, now + 16) }
+    if app.seek_at != 0 { due = std.num.min(due, app.seek_at + 136) }
+    if app.volume_at != 0 { due = std.num.min(due, app.volume_at + 96) }
+    if app.filter_at != 0 { due = std.num.min(due, app.filter_at + 136) }
+    if !app.toast.is_empty() { due = std.num.min(due, app.toast_end + 1) }
+    if due <= now { return 1 }
+    (due - now).to_u32()
+}
+
+priv fn run_gui(paths: Paths, bus: Bus, args: Vec<str>) -> u8
+    needs { Gtk, Canvas, DBus, Audio, Platform, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    Gtk.program(c"bloodfy")
+    Gtk.app_name(c"Bloodfy")
+    if Gtk.init() == 0 {
+        std.sys.Stdio.eprintln("Não foi possível abrir uma janela GTK nesta sessão.")
+        return 2
+    }
+    let session = load_session(paths)
+    let saved_css = selected_theme_css(session.preferences)
+    if args.contains("--safe-theme") || !saved_css.is_empty() && !theme_css_valid(saved_css) {
+        session.preferences.css_enabled = false
+    }
+    let ui = create_ui(session.preferences)
+    defer close_ui(ui)
+    let media = register_mpris(ui)
+    defer unregister_mpris(media)
+    let app = App {
+        paths: paths.clone(), library: load_collection(paths), session, ui,
+        audio: 0, solo_version: solo_version(paths),
+    }
+    // GTK adopts the session locale. libmpv requires LC_NUMERIC=C.
+    let _ = Platform.locale(1, c"C")
+    let player = audio_open(args.contains("--silent-test"))
+    if player != 0 {
+        app.audio = player
+        audio_volume(player, app.session.preferences)
+        let _ = audio_set(player, c"af", equalizer_filter(app.session.preferences))
+    }
+    defer { if player != 0 { Audio.terminate(player) } }
+    initialize(mut app, bus, args)
+    render(mut app, bus)
+    publish_media(mut app, media.connection)
+    Gtk.present(ui.window)
+    while !app.exit && Gtk.visible(ui.window) != 0 {
+        for _ in 0..48 {
+            if Gtk.step(0, 0) == 0 { break }
+        }
+        let actions: u64 = 0
+        let replies: u64 = 0
+        for _ in 0..32 {
+            let action = receive_event(ui.queue)
+            if action.is_empty() { break }
+            dispatch(mut app, bus, action)
+            actions += 1
+        }
+        for _ in 0..32 {
+            let .Ok(reply) = bus.replies.try_recv() else { break }
+            handle_reply(mut app, bus, reply)
+            replies += 1
+        }
+        layout_size(mut app)
+        let previous = app.last_audio
+        tick(mut app, bus, media.connection)
+        if previous != app.last_audio || app.redraw_deck || app.seeked { publish_media(mut app, media.connection) }
+        if app.redraw_deck { refresh_cover_style(mut app, bus) }
+        render(mut app, bus)
+        if !app.exit && Gtk.visible(ui.window) != 0 && actions < 32 && replies < 32 {
+            wait_for_ui(next_ui_delay(app, clock_ms()))
+        }
+    }
+    app.save_session = true
+    save_pending(mut app, bus)
+    0
+}
+
+priv fn run_application(paths: Paths, args: Vec<str>) -> u8
+    needs { Gtk, Canvas, DBus, Audio, Platform, Tags, Loopback, std.Unsafe, std.sys.Stdio,
+            std.sys.Process, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let bus = open_bus()
+    let status = scope {
+        let api = fork { api_worker(bus) }
+        let solo = fork { solo_worker(bus, paths) }
+        let disk = fork { disk_worker(bus, paths) }
+        let art = fork { art_worker(bus, paths) }
+        let code = run_gui(paths, bus, args)
+        close_bus(bus)
+        std.tasks.Task.join_ok(move api)
+        std.tasks.Task.join_ok(move solo)
+        std.tasks.Task.join_ok(move disk)
+        std.tasks.Task.join_ok(move art)
+        code
+    }
+    release_bus(move bus)
+    status
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Gtk, Canvas, DBus, Audio, Platform, Tags, Loopback, std.Unsafe } {
+        let _ = Platform.mask(63)
+        let paths = directories()
+        application_cli(paths, std.os.args())
+    }
+}

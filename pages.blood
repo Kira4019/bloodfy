@@ -1,0 +1,250 @@
+namespace bloodfy
+
+priv fn page_title(app: App) needs { Gtk } {
+    let header = row(app.ui.page, 10, "page-heading")
+    if app.tiny { let _ = icon_button(header, app.ui.queue, "go-previous", "Voltar", "back", "") }
+    let _ = line(header, heading(app.route), "heading")
+}
+
+priv fn library_actions(app: App) needs { Gtk } {
+    let ui = app.ui
+    let page = app.route.page.clone()
+    if page == "local" {
+        let buttons = row(ui.page, 8, "library-toolbar")
+        let _ = action_button(buttons, ui.queue, "folder-open", "Adicionar pasta", "pick-folder", "primary")
+        let _ = action_button(buttons, ui.queue, "document-open", "Abrir arquivos", "pick-files", "soft")
+        if !app.library.folders.is_empty() {
+            let _ = icon_button(buttons, ui.queue, "view-refresh", "Reexaminar pastas", "rescan", "soft")
+        }
+        if app.scanning > 0 { let _ = label(ui.page, "Lendo arquivos…", "muted") }
+    }
+    if page == "search" {
+        let _ = line(ui.page, app.route.value, "muted")
+        let tabs = row(ui.page, 6, "search-tabs")
+        let types = ["local", "track", "album", "artist", "playlist", "show", "episode"]
+        let names = ["Locais", "Faixas", "Álbuns", "Artistas", "Playlists", "Podcasts", "Episódios"]
+        let second = row(ui.page, 6, "search-tabs")
+        Gtk.show(second, flag(app.narrow || app.drawer))
+        for i in 0..types.len() {
+            let parent = if i > 3 && (app.narrow || app.drawer) { second } else { tabs }
+            let tab = text_button(parent, ui.queue, names[i], "category:${types[i]}", "soft small")
+            mark(tab, c"active", app.route.category == types[i])
+        }
+        if !app.online && app.route.category != "local" {
+            let _ = text_button(ui.page, ui.queue, "Entrar para buscar no Spotify", "page:account", "primary")
+            return
+        }
+    }
+    if page == "list" || page == "playlists" || page == "shows" || page == "history" || page == "detail" {
+        let buttons = row(ui.page, 8, "library-toolbar")
+        if page == "list" {
+            let _ = action_button(buttons, ui.queue, "document-edit", "Editar playlist", "edit-list", "soft")
+        } else if page == "playlists" {
+            let _ = text_button(buttons, ui.queue, "Nova playlist", "page:new-list", "soft")
+        } else if page == "shows" {
+            let _ = text_button(buttons, ui.queue, "Episódios salvos", "page:episodes", "soft")
+        } else if page == "history" && app.online {
+            let _ = text_button(buttons, ui.queue, "Recentes do Spotify", "page:recent", "soft")
+        } else if page == "detail" {
+            let caption = if is_saved(app, app.route.parent) { "Remover da biblioteca" } else { "Salvar na biblioteca" }
+            let _ = text_button(buttons, ui.queue, caption, "save-detail", "soft")
+            if item_kind(app.route.value) == "playlist" {
+                let _ = text_button(buttons, ui.queue, "Renomear", "edit-remote", "soft")
+            }
+        }
+    }
+    if !app.rows.is_empty() {
+        let buttons = row(ui.page, 8, "library-toolbar")
+        let first = app.rows[0]
+        if playable(first) || page == "list" || page == "detail" && first.kind != "album" {
+            let _ = action_button(buttons, ui.queue, "media-playback-start", "Tocar", "play-all", "primary")
+            let _ = icon_button(buttons, ui.queue, "media-playlist-shuffle", "Aleatório", "shuffle", "soft")
+        }
+        spacer(buttons)
+        let count = app.rows.len()
+        let _ = label(buttons, if count == 1 { "1 item" } else { "$count itens" }, "secondary")
+        let sort = match app.sort { "title" => "Título", "artist" => "Artista", "album" => "Álbum", _ => "Ordenar" }
+        let _ = text_button(buttons, ui.queue, sort, "sort", "soft small")
+    } else if !app.loading && app.scanning == 0 {
+        let message = match page {
+            "local" => "Escolha arquivos MP3, FLAC, WAV, M4A ou Ogg para começar.",
+            "list" => "Abra as ações de uma faixa para adicioná-la à playlist.",
+            "saved" => "Clique na estrela de uma faixa para guardá-la aqui.",
+            "history" => "Seu histórico aparece quando você começa a ouvir.",
+            "search" => "Nenhum resultado para esta busca.",
+            _ => "Nenhum item disponível.",
+        }
+        paragraph(ui.page, message, "muted")
+    }
+}
+
+priv fn playlist_form(mut app: App) needs { Gtk } {
+    let ui = app.ui
+    let editing = app.route.page == "edit-list"
+    let online = app.route.page == "edit-remote"
+    let value = if editing && app.route.list < app.library.lists.len() {
+        app.library.lists[app.route.list].name.clone()
+    } else if online { app.route.parent.title.clone() } else { "" }
+    let panel = col(ui.page, 14, "card")
+    let action = if online { "rename-remote" } else if editing { "rename-local" } else { "create-local" }
+    app.ui.detail = input(panel, ui.queue, "Nome da playlist", value, action)
+    Gtk.max_length(app.ui.detail, 100)
+    let buttons = row(panel, 9, "")
+    let name = if editing || online { "Salvar" } else { "Criar no Bloodfy" }
+    let _ = text_button(buttons, ui.queue, name, action, "primary")
+    if app.online && !editing && !online && app.route.parent.uri.is_empty() {
+        let _ = text_button(buttons, ui.queue, "Criar no Spotify", "create-remote", "soft")
+    }
+    let _ = text_button(buttons, ui.queue, "Cancelar", "back", "soft")
+    if editing { let _ = text_button(panel, ui.queue, "Excluir playlist local", "confirm-delete", "danger") }
+}
+
+priv fn add_to_page(app: App) needs { Gtk } {
+    let ui = app.ui
+    let _ = line(ui.page, title_of(app.selected), "muted")
+    let _ = action_button(ui.page, ui.queue, "list-add", "Nova playlist local com esta faixa", "create-with", "soft")
+    for i in 0..app.library.lists.len() {
+        nav(ui.page, ui, "audio-x-generic", app.library.lists[i].name, "insert:$i", false)
+    }
+    if app.online && !is_file(app.selected) {
+        let _ = label(ui.page, "Playlists do Spotify", "subhead")
+        for i in 0..app.playlists.len() {
+            nav(ui.page, ui, "media-playlist-consecutive", app.playlists[i].title, "insert-remote:$i", false)
+        }
+    }
+}
+
+priv fn now_page(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
+    let item = app.player.track.clone()
+    let ui = app.ui
+    if item.uri.is_empty() {
+        let content = col(ui.page, 14, "card")
+        paragraph(content, "Escolha uma faixa da biblioteca para começar.", "muted")
+        let actions = row(content, 7, "")
+        let _ = text_button(actions, ui.queue, "Biblioteca local", "page:local", "primary")
+        let _ = text_button(actions, ui.queue, "Buscar", "focus-search", "soft")
+        return
+    }
+    let compact = app.tiny || app.drawer
+    let content = if compact { col(ui.page, 0, "spotlight now-spotlight") } else { row(ui.page, 0, "spotlight now-spotlight") }
+    let art = col(content, 0, "spotlight-art")
+    let path = art_path(mut app, bus, item, true)
+    draw_cover(art, path, if compact { 192 } else { 246 }, "plum")
+    let copy = col(content, 11, "spotlight-copy")
+    Gtk.expand(copy, 1)
+    Gtk.valign(copy, 3)
+    let source = if app.source == .Local { "Arquivo local" } else { app.player.name.clone() }
+    if !source.is_empty() { let _ = line(copy, source, "spotlight-meta") }
+    let title = line(copy, title_of(item), "spotlight-title")
+    tooltip(title, title_of(item))
+    let metadata = playback_summary(item)
+    if !metadata.is_empty() { let _ = line(copy, metadata, "secondary") }
+    let buttons = row(copy, 5, "spotlight-actions")
+    if !item.artist_uri.is_empty() { let _ = text_button(buttons, ui.queue, "Artista", "current-artist", "soft") }
+    if !item.album_uri.is_empty() { let _ = text_button(buttons, ui.queue, "Álbum", "current-album", "soft") }
+    let _ = text_button(buttons, ui.queue, "Adicionar à playlist", "add-current", "soft")
+    if is_file(item) {
+        let _ = icon_button(buttons, ui.queue, "media-view-subtitles", "Letras locais", "page:lyrics", "soft")
+    }
+    let _ = icon_button(buttons, ui.queue, "alarm", "Temporizador", "page:timer", "soft")
+    let _ = icon_button(buttons, ui.queue, "view-fullscreen", "Tela cheia", "fullscreen", "soft")
+}
+
+priv fn render_page(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
+    let ui = app.ui
+    let offset = Gtk.offset(Gtk.scroll_pos(ui.scroll))
+    app.lyric_widgets.clear()
+    app.lyric_mode_button = 0
+    app.lyric_adjust_button = 0
+    app.lyric_row = std.u64.MAX
+    clear_box(ui.page)
+    app.ui.detail = 0
+    app.ui.key = 0
+    app.ui.appearance_field = 0
+    app.ui.theme_url = 0
+    app.ui.css_name = 0
+    app.ui.css_input = 0
+    app.ui.css_editor = 0
+    app.ui.css_export = 0
+    app.ui.gains = [0; 10]
+    let page = app.route.page.clone()
+    if app.reset_scroll {
+        let odd = (Gtk.data(ui.page, c"bf-transition") ?? "") != "a"
+        set_data(ui.page, c"bf-transition", if odd { "a" } else { "b" })
+        mark(ui.page, c"route-enter-a", odd)
+        mark(ui.page, c"route-enter-b", !odd)
+    }
+    if page != "home" { page_title(app) }
+    if page == "home" || page == "now" {
+        set_data(ui.page, c"bf-spotlight", spotlight_identity(app))
+    }
+    match page {
+        "home" => {
+            draw_home(mut app, bus)
+            if !app.rows.is_empty() { draw_rows(mut app, bus) }
+        },
+        "account" => { account_page(mut app) },
+        "devices" => { devices_page(mut app) },
+        "settings" => { settings_page(mut app) },
+        "themes" => { theme_manager_page(mut app) },
+        "equalizer" => { equalizer_page(mut app) },
+        "timer" => { timer_page(app) },
+        "lyrics" => { lyrics_page(mut app, ui.page, ui.scroll, false) },
+        "menu" => {
+            links(mut app, bus, ui.page)
+            nav(ui.page, ui, "avatar-default", "Conta", "page:account", false)
+            nav(ui.page, ui, "audio-headphones", "Dispositivos", "page:devices", false)
+            nav(ui.page, ui, "preferences-system", "Preferências", "page:settings", false)
+        },
+        "now" => { now_page(mut app, bus) },
+        "new-list" | "edit-list" | "edit-remote" => { playlist_form(mut app) },
+        "delete" => {
+            paragraph(ui.page, "Excluir esta playlist do Bloodfy? Os arquivos de áudio continuam na pasta.", "muted")
+            let _ = text_button(ui.page, ui.queue, "Excluir playlist", "delete-list", "soft danger")
+            let _ = text_button(ui.page, ui.queue, "Cancelar", "back", "soft")
+        },
+        "add-to" => { add_to_page(app) },
+        _ => {
+            library_actions(app)
+            draw_rows(mut app, bus)
+            if app.loading { let _ = label(ui.page, "Carregando…", "muted") }
+        },
+    }
+    Gtk.adjustment(Gtk.scroll_pos(ui.scroll), if app.reset_scroll { 0.0 } else { offset })
+    app.reset_scroll = false
+}
+
+priv fn spotlight_identity(app: App) -> str {
+    let track = app.player.track
+    let key = if track.cover.is_empty() && is_file(track) { track.uri.clone() } else { track.cover.clone() }
+    let cover = app.cover_paths.lookup(key) ?? ""
+    let state = if app.player.playing { "play" } else { "idle" }
+    "${track.uri}\n${track.title}\n${track.artist}\n${track.album}\n$key\n$cover\n$state"
+}
+
+priv fn render(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
+    if app.redraw_deck && (app.route.page == "home" || app.route.page == "now") {
+        if (Gtk.data(app.ui.page, c"bf-spotlight") ?? "") != spotlight_identity(app) { app.redraw = true }
+    }
+    if app.redraw || app.redraw_deck || app.redraw_side || app.redraw_queue { adjust_ui(app) }
+    if app.redraw_side { draw_sidebar(mut app, bus) }
+    if app.redraw { render_page(mut app, bus) }
+    if app.drawer && app.lyric_panel && app.route.page != "lyrics" {
+        if app.redraw || app.lyric_scroll == 0 {
+            clear_box(app.ui.drawer)
+            let page = col(0, 10, "")
+            let scroll = scroll_box(app.ui.drawer, page)
+            lyrics_page(mut app, page, scroll, true)
+        }
+    } else if app.redraw_queue && app.drawer { draw_drawer(mut app, bus) }
+    if app.redraw_deck { draw_deck(mut app, bus) }
+    paint_lyrics(mut app)
+    app.redraw_side = false
+    app.redraw = false
+    app.redraw_deck = false
+    app.redraw_queue = false
+    if !app.toast.is_empty() && clock_ms() > app.toast_end { app.toast = "" }
+    let visible = !app.toast.is_empty()
+    if visible { set_label(app.ui.message, app.toast) }
+    if Gtk.visible(app.ui.banner) != flag(visible) { Gtk.show(app.ui.banner, flag(visible)) }
+}

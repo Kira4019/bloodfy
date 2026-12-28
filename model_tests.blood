@@ -1,0 +1,117 @@
+namespace bloodfy
+
+priv fn song(title: str) -> Track { Track { title: title.clone(), uri: "/$title.wav" } }
+
+test "manual copies survive a change of context and clear independently" {
+    let prefs = Preferences {}
+    let q = Queue {}
+    enqueue(mut q, song("A"), false)
+    enqueue(mut q, song("A"), false)
+    enqueue(mut q, song("B"), true)
+    assert start_context(mut q, [song("C"), song("D")], 0, "Album", prefs)
+    assert advance(mut q, prefs, false)
+    assert q.current.title == "B"
+    assert advance(mut q, prefs, false)
+    assert q.current.title == "A"
+    assert q.manual.len() == 1
+    q.manual.clear()
+    assert advance(mut q, prefs, false)
+    assert q.current.title == "D"
+    assert !advance(mut q, prefs, true)
+}
+
+test "jump discards skipped rows and previous returns to real history" {
+    let q = Queue {}
+    let prefs = Preferences { repeat: "track" }
+    assert start_context(mut q, [song("A"), song("B"), song("C")], 0, "Album", prefs)
+    enqueue(mut q, song("D"), false)
+    assert advance(mut q, prefs, true)
+    assert q.current.title == "A"
+    assert queue_jump(mut q, 2, prefs)
+    assert q.current.title == "C"
+    q.position = 5000
+    previous_track(mut q)
+    assert q.current.title == "C"
+    previous_track(mut q)
+    assert q.current.title == "A"
+    assert advance(mut q, prefs, false)
+    assert q.current.title == "C"
+    assert !queue_jump(mut q, 32, prefs)
+}
+
+test "filter and list names preserve accents" {
+    let library = Collection {}
+    assert create_list(mut library, " Coração ")
+    assert !create_list(mut library, "coracao")
+    assert find_tracks([song("Coração ao vivo")], "vivo coracao").len() == 1
+    assert duration_text(3785000) == "1:03:05"
+    assert seconds_from_ms(5009) == "5.009"
+    assert supported_file("/tracks/MÚSICA.FLAC")
+    assert !supported_file("/tracks/link.m3u")
+}
+
+test "state round trip retains queue duplicates" {
+    let state = Session {}
+    enqueue(mut state.queue, song("A"), false)
+    enqueue(mut state.queue, song("A"), false)
+    let saved = std.json.encode(state)
+    let loaded = std.json.decode<Session>(saved)?
+    assert loaded.queue.manual.len() == 2
+    assert loaded.queue.manual[1].title == "A"
+}
+
+test "private subprocess pipe supports non-ASCII input and timeouts" {
+    provide { std.sys.Host } {
+        assert command_input("cat", [], "ação", 2000) == .Some("ação")
+        assert command_input("false", [], "", 2000).is_none()
+    }
+}
+
+test "local decoder loads a WAV, pauses and seeks without an audio device" {
+    provide { std.sys.Host, Audio, Platform, Tags, std.Unsafe } {
+        let temp = std.r#test.TempDir.with_prefix("bloodfy-audio")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("Ação & teste.wav")?
+        let wav = std.bytes.Bytes.new()
+        wav.push_str("RIFF")
+        wav.push_u32_le(64036)
+        wav.push_str("WAVEfmt ")
+        wav.push_u32_le(16)
+        wav.push_u16_le(1)
+        wav.push_u16_le(1)
+        wav.push_u32_le(8000)
+        wav.push_u32_le(16000)
+        wav.push_u16_le(2)
+        wav.push_u16_le(16)
+        wav.push_str("data")
+        wav.push_u32_le(64000)
+        wav.push_bytes(Vec.filled<u8>(64000, 0).view_of())
+        std.sys.Fs.write_atomic(path, wav.view_of())?
+        let results = scan_folder(temp.path())
+        assert results.len() == 1
+        assert results[0].title == "Ação & teste"
+        let h = audio_open(true)
+        assert h != 0
+        defer Audio.terminate(h)
+        assert audio_play(h, path, 0, true)
+        let deadline = clock_ms() + 4000
+        let loaded = false
+        while clock_ms() < deadline {
+            let event = audio_event(h)
+            if event == .Loaded {
+                loaded = true
+                break
+            }
+            Platform.sleep(1000)
+        }
+        assert loaded
+        assert audio_get(h, c"pause") == "yes"
+        assert ms_from_seconds(audio_get(h, c"duration")) == 4000
+        assert audio_seek(h, 2000)
+        let _ = audio_set(h, c"pause", "no")
+        Platform.sleep(180000)
+        assert ms_from_seconds(audio_get(h, c"time-pos")) >= 2000
+        assert audio_set(h, c"af", equalizer_filter(Preferences { equalizer: [1, -2, 3] }))
+        audio_stop(h)
+    }
+}

@@ -1,0 +1,282 @@
+namespace bloodfy
+
+priv struct LyricWord {
+    ms: u64
+    text: str
+}
+
+priv struct Lyric {
+    ms: u64 = std.u64.MAX
+    text: str = ""
+    words: Vec<LyricWord> = []
+}
+
+priv struct Lyrics {
+    lines: Vec<Lyric> = []
+    offset: i64 = 0
+    instrumental: bool = false
+    error: str = ""
+}
+
+priv fn lyric_stamp(value: str) -> Option<u64> {
+    let parts = value.split(":")
+    if parts.len() != 2 { return .None }
+    let min = std.num.parse_u64(parts[0]) ?? 10000
+    let sec = std.num.parse_f64(parts[1]) ?? -1.0
+    if min < 10000 && sec >= 0.0 && sec < 60.0 {
+        return .Some(min * 60000 + (sec * 1000.0 + 0.5).to_u64())
+    }
+    .None
+}
+
+priv fn lyric_words(text: str, start: u64) -> Vec<LyricWord> {
+    let words: Vec<LyricWord> = []
+    let rest = text.clone()
+    let time = start
+    while (try std.text.split_once(rest, "<")).ok() is .Some(open) {
+        let .Some(tag) = (try std.text.split_once(open.after, ">")).ok() else { break }
+        let .Some(stamp) = lyric_stamp(tag.before) else { return [] }
+        if stamp < time { return [] }
+        if !open.before.is_empty() { words.push(LyricWord { ms: time, text: open.before.clone() }) }
+        time = stamp
+        rest = tag.after.clone()
+    }
+    if time == start && words.is_empty() && rest == text { return [] }
+    if !rest.is_empty() { words.push(LyricWord { ms: time, text: rest }) }
+    words
+}
+
+priv fn read_lyrics(text: str) -> Lyrics {
+    let lyrics = Lyrics {}
+    for raw in text.lines() {
+        let line = (raw.trim().strip_prefix("﻿") ?? raw.trim()).trim()
+        if line == "[instrumental:true]" {
+            lyrics.instrumental = true
+            continue
+        }
+        if line.starts_with("[offset:") {
+            let .Some(tag) = (try std.text.split_once(line, "]")).ok() else { continue }
+            lyrics.offset = std.num.clamp(std.num.parse_i64(tag.before.replace("[offset:", "")) ?? 0, -600000, 600000)
+            continue
+        }
+        let stamps: Vec<u64> = []
+        while line.starts_with("[") {
+            let .Some(tag) = (try std.text.split_once(line, "]")).ok() else { break }
+            let stamp = lyric_stamp(tag.before.replace("[", ""))
+            if stamp is .Some(ms) { stamps.push(ms) }
+            else if tag.before.contains(":") && stamps.is_empty() { line = tag.after.trim(); continue }
+            else { break }
+            line = tag.after.trim()
+        }
+        if stamps.is_empty() && !line.is_empty() { lyrics.lines.push(Lyric { text: line.clone() }) }
+        for value in stamps {
+            let words = lyric_words(line, value)
+            let content = if words.is_empty() { line.clone() } else {
+                let joined = ""
+                for word in words { joined = "$joined${word.text}" }
+                joined
+            }
+            lyrics.lines.push(Lyric { ms: value, text: content, words })
+            if lyrics.lines.len() >= 3000 { break }
+        }
+        if lyrics.lines.len() >= 3000 { break }
+    }
+    lyrics.lines.sort_by_key { entry => entry.ms }
+    lyrics
+}
+
+priv fn active_lyric(lyrics: Lyrics, time: i64) -> u64 {
+    if time < 0 { return std.u64.MAX }
+    let low: u64 = 0
+    let high = lyrics.lines.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if lyrics.lines[mid].ms <= time.to_u64() { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { std.u64.MAX } else { low - 1 }
+}
+
+priv fn lyric_time(app: App) -> i64 {
+    current_time(app).to_i64() + app.lyrics.offset + app.lyric_adjust
+}
+
+priv fn sync_lyrics(mut app: App, bus: Bus) {
+    let track = app.player.track
+    if app.lyric_uri == track.uri { return }
+    app.lyric_uri = track.uri.clone()
+    app.lyrics = Lyrics {}
+    app.lyric_ticket += 1
+    app.lyric_adjust = 0
+    app.lyric_follow = true
+    app.lyric_loading = app.source == .Local && is_file(track)
+    if app.lyric_loading {
+        let _ = bus.disk.send(Job { kind: "lyrics", path: track.uri.clone(), ticket: app.lyric_ticket })
+    }
+    if app.route.page == "lyrics" || app.drawer && app.lyric_panel { app.redraw = true }
+}
+
+priv fn lyric_action(mut app: App, bus: Bus, op: str, index: u64) needs { Audio, Gtk } {
+    if app.route.page != "lyrics" && (!app.drawer || !app.lyric_panel) { return }
+    match op {
+        "lyric-seek" => {
+            if app.lyric_uri != app.player.track.uri || index >= app.lyrics.lines.len() { return }
+            let ms = app.lyrics.lines[index].ms
+            if ms == std.u64.MAX { return }
+            seek_to(mut app, bus, std.num.max(0, ms.to_i64() - app.lyrics.offset - app.lyric_adjust).to_u64())
+        },
+        "lyric-follow" => { app.lyric_follow = !app.lyric_follow },
+        "lyric-earlier" => { app.lyric_adjust = std.num.min(30000, app.lyric_adjust + 100) },
+        "lyric-later" => { app.lyric_adjust = std.num.max(-30000, app.lyric_adjust - 100) },
+        "lyric-reset" => { app.lyric_adjust = 0 },
+        _ => {},
+    }
+    if app.lyric_mode_button != 0 {
+        set_label(Gtk.first(app.lyric_mode_button), if app.lyric_follow { "Navegar" } else { "Acompanhar" })
+        set_label(Gtk.first(app.lyric_adjust_button), "${app.lyric_adjust} ms")
+    }
+}
+
+priv fn lyrics_page(mut app: App, page: u64, scroll: u64, panel: bool) needs { Gtk } {
+    let ui = app.ui
+    app.lyric_widgets.clear()
+    app.lyric_mode_button = 0
+    app.lyric_adjust_button = 0
+    app.lyric_row = std.u64.MAX
+    app.lyric_scroll = scroll
+    app.lyric_page = page
+    app.lyric_scroll_at = 0
+    let header = row(page, 8, "")
+    let _ = line(header, title_of(app.player.track), "subhead")
+    if panel {
+        let _ = icon_button(header, ui.queue, "view-fullscreen", "Abrir página de letras", "page:lyrics", "soft")
+        let _ = icon_button(header, ui.queue, "window-close", "Fechar letras", "lyric-panel", "")
+    } else {
+        let _ = icon_button(header, ui.queue, "view-fullscreen", "Tela cheia", "fullscreen", "soft")
+    }
+    if app.lyric_loading {
+        paragraph(page, "Lendo letra…", "muted")
+        return
+    }
+    if app.lyrics.lines.is_empty() {
+        if !app.lyrics.error.is_empty() {
+            paragraph(page, app.lyrics.error, "muted")
+            return
+        }
+        if app.lyrics.instrumental {
+            paragraph(page, "Faixa instrumental.", "muted")
+            return
+        }
+        let caption = if app.player.track.uri.is_empty() { "Escolha uma faixa para acompanhar a letra." }
+            else if !is_file(app.player.track) { "Letras disponíveis para arquivos locais." }
+            else { "Adicione um .lrc ou .txt ao lado da faixa, ou grave a letra nas tags do áudio." }
+        paragraph(page, caption, "muted")
+        return
+    }
+    let timed = app.lyrics.lines[0].ms != std.u64.MAX
+    if timed {
+        let bar = row(page, 5, "")
+        let mode = if app.lyric_follow { "Navegar" } else { "Acompanhar" }
+        app.lyric_mode_button = text_button(bar, ui.queue, mode, "lyric-follow", "soft small")
+        let _ = icon_button(bar, ui.queue, "go-previous", "Adiantar letra em 100 ms", "lyric-earlier", "soft")
+        app.lyric_adjust_button = text_button(bar, ui.queue, "${app.lyric_adjust} ms", "lyric-reset", "soft small")
+        let _ = icon_button(bar, ui.queue, "go-next", "Atrasar letra em 100 ms", "lyric-later", "soft")
+    }
+    let sheet = col(page, 4, "lyric-sheet")
+    for i in 0..app.lyrics.lines.len() {
+        let entry = app.lyrics.lines[i]
+        let widget = if entry.ms != std.u64.MAX && !entry.text.is_empty() {
+            button(sheet, ui.queue, "lyric-seek:$i", "lyric-line")
+        } else { col(sheet, 0, "lyric-line") }
+        let text = label(0, entry.text, "big-lyric")
+        Gtk.wrap(text, 1)
+        Gtk.wrap_mode(text, 2)
+        Gtk.max_chars(text, 56)
+        if entry.ms != std.u64.MAX && !entry.text.is_empty() { Gtk.child(widget, text) }
+        else { Gtk.append(widget, text) }
+        app.lyric_widgets.push(widget)
+    }
+}
+
+priv fn lyric_markup(entry: Lyric, time: i64) -> str {
+    let value = ""
+    for word in entry.words {
+        let escaped = word.text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        if time >= word.ms.to_i64() { value = "$value<b>$escaped</b>" }
+        else { value = "$value<span alpha='55%'>$escaped</span>" }
+    }
+    value
+}
+
+priv fn paint_lyrics(mut app: App) needs { Gtk } {
+    app.lyric_scrolling = false
+    if app.lyric_uri != app.player.track.uri || app.lyric_widgets.is_empty() || app.mini || app.route.page != "lyrics" && (!app.drawer || !app.lyric_panel) { return }
+    let time = lyric_time(app)
+    let index = active_lyric(app.lyrics, time)
+    if app.lyric_row != index {
+        if app.lyric_row < app.lyric_widgets.len() {
+            let previous = app.lyric_widgets[app.lyric_row]
+            mark(previous, c"active", false)
+            provide { std.mem.Arena } {
+                Gtk.label_text(Gtk.first(previous), std.ffi.CStr.from_str(app.lyrics.lines[app.lyric_row].text) ?? c"")
+            }
+        }
+        app.lyric_row = index
+        app.lyric_markup = ""
+        if index < app.lyric_widgets.len() { mark(app.lyric_widgets[index], c"active", true) }
+    }
+    if index >= app.lyric_widgets.len() { return }
+    let entry = app.lyrics.lines[index]
+    let widget = app.lyric_widgets[index]
+    if !entry.words.is_empty() {
+        let markup = lyric_markup(entry, time)
+        if app.lyric_markup != markup {
+            provide { std.mem.Arena } {
+                Gtk.markup(Gtk.first(widget), std.ffi.CStr.from_str(markup) ?? c"")
+            }
+            app.lyric_markup = markup
+        }
+    }
+    if !app.lyric_follow { return }
+    let adjust = Gtk.scroll_pos(app.lyric_scroll)
+    let current = Gtk.offset(adjust)
+    let x: [f64; 1] = [0.0]
+    let y: [f64; 1] = [0.0]
+    if Gtk.translate(widget, app.lyric_page, 0.0, 0.0, mut x, mut y) != 0 {
+        let page = Gtk.page_size(adjust)
+        let target = std.num.clamp(y[0] - page * 0.34, 0.0, std.num.max(0.0, Gtk.upper(adjust) - page))
+        let delta = target - current
+        let now = clock_ms()
+        let elapsed = std.num.min(now - app.lyric_scroll_at, 32).to_f64()
+        app.lyric_scroll_at = now
+        if delta > 0.5 || delta < -0.5 {
+            app.lyric_scrolling = true
+            Gtk.adjustment(adjust, current + delta * elapsed / 90.0)
+        }
+    }
+}
+
+test "lyrics sort repeated stamps and wait for the first line" {
+    let lyrics = read_lyrics("[offset:+100]\n[ar:Artista fictício]\n[00:04.50][00:02.25]Luz de papel\n[00:03.00]\n")
+    assert lyrics.offset == 100
+    assert lyrics.lines.len() == 3
+    assert lyrics.lines[0].ms == 2250
+    assert lyrics.lines[1].text.is_empty()
+    assert lyrics.lines[2].ms == 4500
+    assert active_lyric(lyrics, 2249) == std.u64.MAX
+    assert active_lyric(lyrics, 2250) == 0
+    assert active_lyric(lyrics, 4100) == 1
+    assert active_lyric(lyrics, 4500) == 2
+    assert active_lyric(lyrics, -1) == std.u64.MAX
+}
+
+test "lyrics preserve plain text and escape enhanced word markup" {
+    let plain = read_lyrics("Luz de papel\n[refrão]\n")
+    assert plain.lines.len() == 2
+    assert active_lyric(plain, 9999) == std.u64.MAX
+    let lyrics = read_lyrics("[00:01.00]<00:01.00>Sol & <00:01.40>lua\n")
+    assert lyrics.lines[0].text == "Sol & lua"
+    assert lyrics.lines[0].words.len() == 2
+    assert lyrics.lines[0].words[1].ms == 1400
+    assert lyric_markup(lyrics.lines[0], 1200).contains("<b>Sol &amp; </b>")
+    assert lyric_markup(lyrics.lines[0], 1500).contains("<b>lua</b>")
+}

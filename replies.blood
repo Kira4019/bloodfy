@@ -1,0 +1,301 @@
+namespace bloodfy
+
+priv fn sort_rows(mut app: App) {
+    match app.sort {
+        "title" => { app.rows.sort_by_key { t => fold(title_of(t)) } },
+        "artist" => { app.rows.sort_by_key { t => fold(t.artist) } },
+        "album" => { app.rows.sort_by_key { t => fold(t.album) } },
+        _ => {},
+    }
+}
+
+priv fn merge_files(mut library: Collection, items: Vec<Track>) -> u64 {
+    let by_uri: Map<str, u64> = Map.new()
+    for i in 0..library.files.len() { by_uri.insert(library.files[i].uri.clone(), i) }
+    let count = library.files.len()
+    for item in items {
+        if !is_file(item) || !playable(item) { continue }
+        if by_uri.lookup(item.uri) is .Some(index) {
+            let previous = library.files[index].cover.clone()
+            library.files[index] = item.clone()
+            if item.cover.is_empty() { library.files[index].cover = previous }
+        } else {
+            by_uri.insert(item.uri.clone(), library.files.len())
+            library.files.push(item.clone())
+        }
+    }
+    library.files.len() - count
+}
+
+priv fn accept_scan(mut app: App, bus: Bus, reply: Reply) needs { Audio, std.Unsafe, std.sys.Fs } {
+    if app.scanning > 0 { app.scanning -= 1 }
+    if reply.error.is_empty() {
+        let count = merge_files(mut app.library, reply.page.items)
+        if reply.kind == "folder" && !app.library.folders.contains(reply.key) {
+            app.library.folders.push(reply.key.clone())
+        }
+        if reply.kind == "folder" {
+            notify(mut app, "${reply.page.items.len()} arquivos encontrados · $count novos")
+        }
+        app.save_library = true
+    } else {
+        notify(mut app, reply.error)
+    }
+    if app.route.page == "local" && app.scanning == 0 {
+        reload_rows(mut app, bus)
+        sort_rows(mut app)
+    }
+    if app.start_file == reply.key && !reply.page.items.is_empty() {
+        app.start_file = ""
+        if start_context(mut app.session.queue, reply.page.items, 0, "Arquivos locais", app.session.preferences) {
+            local_start(mut app, bus)
+        }
+    }
+}
+
+priv fn accept_catalog(mut app: App, bus: Bus, reply: Reply) {
+    if !app.online || reply.ticket != app.ticket { return }
+    app.loading = false
+    app.redraw = true
+    if !reply.error.is_empty() {
+        notify(mut app, reply.error)
+        return
+    }
+    app.next = reply.page.next.clone()
+    if reply.kind == "more" { app.page_size += 50 } else { app.rows.clear() }
+    let parent = app.route.parent.clone()
+    for row in reply.page.items {
+        let item = row.clone()
+        if parent.kind == "album" || parent.kind == "show" {
+            if item.album_uri.is_empty() { item.album_uri = parent.uri.clone() }
+            if item.album.is_empty() { item.album = parent.title.clone() }
+            if item.cover.is_empty() { item.cover = parent.cover.clone() }
+            if item.artist.is_empty() { item.artist = parent.artist.clone() }
+        }
+        if app.route.page == "liked" || app.route.page == "episodes" {
+            app.membership.insert(item.uri.clone(), true)
+        }
+        app.rows.push(item)
+    }
+    if !parent.uri.is_empty() { check_membership(mut app, bus, [parent.clone()]) }
+    check_membership(mut app, bus, reply.page.items)
+    sort_rows(mut app)
+}
+
+priv fn accept_playback(mut app: App, bus: Bus, reply: Reply) needs { Audio, std.Unsafe, std.sys.Fs } {
+    if reply.kind == "solo_now" {
+        app.solo_pending = false
+        if !app.session.preferences.soloist { return }
+        if reply.text != app.solo_status {
+            app.solo_status = reply.text.clone()
+            if app.route.page == "devices" { app.redraw = true }
+        }
+        if app.solo_status == "ready" && !app.waiting_link.is_empty() {
+            let link = app.waiting_link.clone()
+            app.waiting_link = ""
+            do_search(mut app, bus, link)
+            return
+        }
+        if app.source == .Local && app.device.is_empty() && reply.player.active &&
+            !app.player.playing && reply.player.playing && reply.ticket == app.play_ticket {
+            let _ = use_streaming(mut app, bus)
+        }
+        if app.source != .Soloist { return }
+    } else {
+        app.web_pending = false
+        if app.source != .Connect { return }
+    }
+    if reply.ticket != app.play_ticket { return }
+    if !reply.error.is_empty() || !reply.player.active {
+        if app.player.playing && clock_ms() > app.last_change + 2000 {
+            app.player.position = current_time(app)
+            app.player.playing = false
+            app.redraw_deck = true
+        }
+        return
+    }
+    let changed = app.player.track.uri != reply.player.track.uri
+    observe_remote(mut app, bus, reply.player.clone())
+    if changed && app.online { check_membership(mut app, bus, [reply.player.track.clone()]) }
+}
+
+priv fn accept_solo(mut app: App, bus: Bus, reply: Reply) {
+    app.solo_pending = false
+    if !reply.error.is_empty() {
+        app.solo_status = "offline"
+        if app.source == .Soloist { leave_remote(mut app) }
+        notify(mut app, reply.error)
+    } else if reply.kind == "solo_install" {
+        app.solo_version = reply.text.clone()
+        app.solo_status = "off"
+        notify(mut app, "Soloist instalado no Bloodfy.")
+        if app.session.preferences.soloist { launch_solo(mut app, bus, "") }
+    } else if reply.kind != "solo_stop" {
+        app.solo_version = reply.text.clone()
+        app.session.preferences.soloist = true
+        app.solo_status = "starting"
+        app.last_solo = 0
+        app.save_session = true
+    }
+    if app.route.page == "devices" { app.redraw = true }
+}
+
+priv fn accept_account(mut app: App, bus: Bus, reply: Reply) {
+    app.logging_in = false
+    if !reply.error.is_empty() {
+        if app.route.page == "account" { app.redraw = true }
+        notify(mut app, reply.error)
+        return
+    }
+    app.online = true
+    app.user = reply.text.clone()
+    app.session.preferences.client_id = reply.key.clone()
+    app.save_session = true
+    app.redraw_side = true
+    if app.route.page == "account" && reply.kind == "login" {
+        switch_page(mut app, bus, Route {})
+    } else if app.route.page != "new-list" && app.ui.key == 0 {
+        if app.route.page == "home" || app.route.page == "account" || app.route.page == "search" {
+            app.redraw = true
+        }
+    }
+    if !reply.saved {
+        notify(mut app, "Conexão válida nesta sessão. O chaveiro do sistema está indisponível.")
+    } else if reply.kind == "login" {
+        notify(mut app, "Spotify conectado.")
+    }
+    load_account(bus)
+}
+
+priv fn accept_mutation(mut app: App, bus: Bus, reply: Reply) {
+    if !app.online { return }
+    if reply.kind == "saved" || reply.kind == "unsaved" {
+        let saved = reply.kind == "saved"
+        app.membership.insert(reply.key.clone(), saved)
+        app.redraw_deck = true
+        if app.ui.detail == 0 && app.ui.key == 0 { app.redraw = true }
+        if !saved && (app.route.page == "liked" || app.route.page == "episodes") {
+            if track_index(app.rows, reply.key) is .Some(i) { let _ = try app.rows.remove(i) }
+        }
+        if item_kind(reply.key) == "playlist" {
+            let _ = bus.api.send(Job { kind: "my_lists", path: "/me/playlists?limit=50" })
+        }
+        notify(mut app, if saved { "Salvo na biblioteca do Spotify." } else { "Removido da biblioteca do Spotify." })
+        return
+    }
+    if reply.kind == "created" || reply.kind == "renamed" {
+        let _ = bus.api.send(Job { kind: "my_lists", path: "/me/playlists?limit=50" })
+    }
+    if app.ticket == reply.ticket {
+        match reply.kind {
+            "created" => {
+                let item = decode_item(std.json.Cursor.new(reply.text))
+                if item.uri.is_empty() { to_page(mut app, bus, "playlists") } else { open_item(mut app, bus, item) }
+            },
+            "renamed" => {
+                let item = app.route.parent.clone()
+                item.title = reply.key.clone()
+                open_item(mut app, bus, item)
+            },
+            "added" => { navigate_history(mut app, bus, false) },
+            "removed" | "reordered" => { reload_rows(mut app, bus) },
+            _ => {},
+        }
+    }
+    notify(mut app, "Playlist atualizada no Spotify.")
+}
+
+priv fn handle_reply(mut app: App, bus: Bus, move reply: Reply) needs { Platform, Audio, Gtk, std.Unsafe, std.sys.Fs } {
+    match reply.kind {
+        "css-download" => { accept_theme_download(mut app, reply)
+            return },
+        "lyrics" => {
+            if reply.ticket == app.lyric_ticket && reply.key == app.player.track.uri {
+                app.lyrics = reply.lyrics.clone()
+                app.lyric_loading = false
+                if app.route.page == "lyrics" || app.drawer && app.lyric_panel { app.redraw = true }
+            }
+            return
+        },
+        "cover" => {
+            app.cover_paths.insert(reply.key.clone(), cache_path(app.paths, reply.key))
+            if app.cover_changed == 0 { app.cover_changed = clock_ms() }
+            return
+        },
+        "file" | "folder" => { accept_scan(mut app, bus, reply)
+            return },
+        "login" | "restore" => { accept_account(mut app, bus, reply)
+            return },
+        "catalog" | "more" => { accept_catalog(mut app, bus, reply)
+            return },
+        "solo_start" | "solo_setup" | "solo_install" | "solo_stop" => { accept_solo(mut app, bus, reply)
+            return },
+        "solo_now" | "web_now" => { accept_playback(mut app, bus, reply)
+            return },
+        "membership" => {
+            let uris = reply.key.split(",")
+            let flags = std.json.decode<Vec<bool>>(reply.text) ?? []
+            if app.online && flags.len() == uris.len() {
+                for i in 0..uris.len() { app.membership.insert(uris[i].clone(), flags[i]) }
+                if app.ui.detail == 0 && app.ui.key == 0 && !app.rows.is_empty() { app.redraw = true }
+                app.redraw_deck = true
+            }
+            return
+        },
+        "solo_control" | "web_control" => {
+            if reply.ticket != app.play_ticket { return }
+            app.last_solo = 0
+            app.last_remote = 0
+            if !reply.error.is_empty() {
+                app.player.playing = false
+                app.redraw_deck = true
+            }
+        },
+        _ => {},
+    }
+    if !reply.error.is_empty() {
+        if reply.kind != "home" { notify(mut app, reply.error) }
+        return
+    }
+    match reply.kind {
+        "home" if app.online => {
+            app.home.clear()
+            for item in reply.page.items { let _ = add_unique(mut app.home, item) }
+            if app.route.page == "home" {
+                reload_rows(mut app, bus)
+                check_membership(mut app, bus, reply.page.items)
+            }
+        },
+        "my_lists" if app.online => {
+            app.playlists = reply.page.items.clone()
+            app.redraw_side = true
+            if app.route.page == "add-to" { app.redraw = true }
+        },
+        "devices" if app.online => {
+            app.devices = reply.page.items.clone()
+            if app.route.page == "devices" { app.redraw = true }
+        },
+        "transfer" if app.online => {
+            app.device = reply.key.clone()
+            app.device_name = "Spotify Connect"
+            if track_index(app.devices, reply.key) is .Some(i) { app.device_name = app.devices[i].title.clone() }
+            if use_streaming(mut app, bus) {
+                app.play_ticket += 1
+                app.last_remote = 0
+                app.player = Playback { name: app.device_name.clone() }
+                app.external_queue.clear()
+                refresh_all(mut app)
+                let _ = bus.api.send(Job { kind: "devices", path: "/me/player/devices" })
+                notify(mut app, "Reprodução em ${app.device_name}.")
+            }
+        },
+        "solo_queue" | "web_queue" if reply.ticket == app.play_ticket && app.source != .Local => {
+            app.external_queue = reply.page.items.clone()
+            app.redraw_queue = true
+        },
+        "added" | "removed" | "created" | "renamed" | "reordered" | "saved" | "unsaved" => {
+            accept_mutation(mut app, bus, reply)
+        },
+        _ => {},
+    }
+}

@@ -1,0 +1,269 @@
+namespace bloodfy
+
+@derive(Copy, Eq)
+priv enum Source { Local, Soloist, Connect }
+
+priv struct Route {
+    page: str = "home"
+    title: str = ""
+    value: str = ""
+    category: str = "track"
+    parent: Track = Track {}
+    list: u64 = 0
+}
+
+priv struct App {
+    paths: Paths
+    library: Collection
+    session: Session
+    ui: Ui
+    audio: u64
+    media: MediaState = MediaState {}
+    media_ready: bool = false
+    seeked: bool = false
+    stopped: bool = false
+    source: Source = .Local
+    player: Playback = Playback {}
+    loaded: bool = false
+    loading_file: bool = false
+    route: Route = Route {}
+    back: Vec<Route> = []
+    forward: Vec<Route> = []
+    rows: Vec<Track> = []
+    home: Vec<Track> = []
+    playlists: Vec<Track> = []
+    devices: Vec<Track> = []
+    external_queue: Vec<Track> = []
+    next: str = ""
+    ticket: u64 = 0
+    play_ticket: u64 = 0
+    loading: bool = false
+    sort: str = ""
+    page_size: u64 = 50
+    sidebar_size: u64 = 20
+    sidebar_scroll: u64 = 0
+    sidebar_box: u64 = 0
+    sidebar_list: u64 = 0
+    membership: Map<str, bool> = Map.new()
+    last_membership: str = ""
+    online: bool = false
+    user: str = ""
+    logging_in: bool = false
+    solo_status: str = "off"
+    solo_version: str = ""
+    solo_pending: bool = false
+    web_pending: bool = false
+    device: str = ""
+    device_name: str = ""
+    last_remote: u64 = 0
+    last_solo: u64 = 0
+    last_queue: u64 = 0
+    last_audio: u64 = 0
+    last_save: u64 = 0
+    last_change: u64 = 0
+    position_at: u64 = 0
+    toast: str = ""
+    toast_end: u64 = 0
+    drawer: bool = false
+    mini: bool = false
+    narrow: bool = false
+    tiny: bool = false
+    redraw: bool = true
+    reset_scroll: bool = true
+    redraw_queue: bool = true
+    redraw_side: bool = true
+    redraw_deck: bool = true
+    save_library: bool = false
+    save_session: bool = false
+    exit: bool = false
+    cover_paths: Map<str, str> = Map.new()
+    cover_changed: u64 = 0
+    selected: Track = Track {}
+    sleep_at: u64 = 0
+    sleep_track: bool = false
+    seek_at: u64 = 0
+    volume_at: u64 = 0
+    bookmark: u64 = 0
+    scanning: u64 = 0
+    lyrics: Lyrics = Lyrics {}
+    lyric_row: u64 = std.u64.MAX
+    lyric_ticket: u64 = 0
+    appearance_key: str = "accent"
+    cover_style_path: str = ""
+    cover_color: str = ""
+    css_pending_url: str = ""
+    css_download: bool = false
+    css_watch_at: u64 = 0
+    css_seen: str = ""
+    lyric_panel: bool = false
+    lyric_mode_button: u64 = 0
+    lyric_adjust_button: u64 = 0
+    lyric_scroll: u64 = 0
+    lyric_page: u64 = 0
+    lyric_scrolling: bool = false
+    lyric_scroll_at: u64 = 0
+    lyric_loading: bool = false
+    lyric_adjust: i64 = 0
+    lyric_follow: bool = true
+    lyric_widgets: Vec<u64> = []
+    lyric_markup: str = ""
+    lyric_uri: str = ""
+    start_file: str = ""
+    waiting_link: str = ""
+    filter_at: u64 = 0
+}
+
+priv fn notify(mut app: App, text: str) {
+    app.toast = text.clone()
+    app.toast_end = clock_ms() + 6500
+}
+
+priv fn refresh_all(mut app: App) {
+    app.redraw = true
+    app.redraw_queue = true
+    app.redraw_side = true
+    app.redraw_deck = true
+}
+
+priv fn save_pending(mut app: App, bus: Bus) {
+    if app.save_session {
+        let _ = bus.disk.send(Job { kind: "session", body: std.json.encode(app.session) })
+        app.save_session = false
+        app.last_save = clock_ms()
+    }
+    if app.save_library {
+        let _ = bus.disk.send(Job { kind: "collection", body: std.json.encode(app.library) })
+        app.save_library = false
+    }
+}
+
+priv fn queue_catalog(mut app: App, bus: Bus, kind: str, path: str) {
+    let route = app.route
+    let section = match route.page {
+        "search" => "${route.category}s",
+        "artists" => "artists",
+        _ => "",
+    }
+    app.loading = true
+    let _ = bus.api.send(Job { kind: kind.clone(), path: path.clone(), key: section, ticket: app.ticket })
+}
+
+priv fn reload_rows(mut app: App, bus: Bus) {
+    app.ticket += 1
+    app.loading = false
+    app.next = ""
+    app.rows.clear()
+    let page = app.route.page.clone()
+    match page {
+        "local" => { app.rows = app.library.files.clone() },
+        "saved" => { app.rows = app.library.liked.clone() },
+        "history" => { app.rows = app.library.recent.clone() },
+        "list" => {
+            if app.route.list < app.library.lists.len() {
+                app.rows = app.library.lists[app.route.list].items.clone()
+            }
+        },
+        "home" => { app.rows = if app.home.is_empty() { app.library.recent.clone() } else { app.home.clone() } },
+        "devices" => {
+            if app.online { let _ = bus.api.send(Job { kind: "devices", path: "/me/player/devices" }) }
+        },
+        "search" if app.route.category == "local" => { app.rows = find_tracks(app.library.files, app.route.value) },
+        "search" | "playlists" | "liked" | "recent" | "albums" | "shows" | "episodes" | "artists" | "top" | "detail" => {
+            if app.online {
+                let path = catalog_path(page, app.route.value, app.route.category)
+                if !path.is_empty() { queue_catalog(mut app, bus, "catalog", path) }
+            }
+        },
+        _ => {},
+    }
+    app.redraw = true
+}
+
+priv fn switch_page(mut app: App, bus: Bus, move route: Route) {
+    app.route = route
+    app.page_size = 50
+    app.sidebar_size = 20
+    app.sort = ""
+    app.reset_scroll = true
+    app.redraw_side = true
+    reload_rows(mut app, bus)
+}
+
+priv fn navigate(mut app: App, bus: Bus, move route: Route) {
+    if app.route.page != route.page || app.route.value != route.value || app.route.list != route.list {
+        app.back.push(app.route.clone())
+        if app.back.len() > 40 { let _ = try app.back.remove(0) }
+        app.forward.clear()
+    }
+    switch_page(mut app, bus, route)
+}
+
+priv fn to_page(mut app: App, bus: Bus, name: str) {
+    navigate(mut app, bus, Route { page: name.clone() })
+}
+
+priv fn navigate_history(mut app: App, bus: Bus, forward: bool) {
+    let route = if forward {
+        if app.forward.is_empty() { return }
+        app.back.push(app.route.clone())
+        app.forward.pop() ?? Route {}
+    } else {
+        if app.back.is_empty() { return }
+        app.forward.push(app.route.clone())
+        app.back.pop() ?? Route {}
+    }
+    switch_page(mut app, bus, route)
+}
+
+priv fn heading(route: Route) -> str {
+    if !route.title.is_empty() { return route.title.clone() }
+    match route.page {
+        "home" => "Início",
+        "search" => "Resultados da busca",
+        "local" => "Arquivos locais",
+        "saved" => "Favoritas locais",
+        "history" => "Histórico",
+        "account" => "Conectar ao Spotify",
+        "devices" => "Dispositivos",
+        "settings" => "Preferências",
+        "themes" => "Temas personalizados",
+        "liked" => "Músicas curtidas",
+        "albums" => "Álbuns",
+        "artists" => "Artistas",
+        "shows" => "Podcasts",
+        "episodes" => "Episódios salvos",
+        "top" => "Mais ouvidas",
+        "recent" => "Recentes do Spotify",
+        "playlists" => "Playlists do Spotify",
+        "new-list" => "Nova playlist",
+        "add-to" => "Adicionar à playlist",
+        "edit-list" => "Editar playlist",
+        "delete" => "Excluir playlist",
+        "edit-remote" => "Renomear playlist",
+        "menu" => "Menu",
+        "equalizer" => "Equalizador",
+        "lyrics" => "Letra",
+        "timer" => "Temporizador",
+        "now" => "Em reprodução",
+        _ => "Bloodfy",
+    }
+}
+
+priv fn art_path(mut app: App, bus: Bus, item: Track, full: bool) -> str {
+    if item.cover.starts_with("/") { return item.cover.clone() }
+    let url = if item.cover.is_empty() && full && is_file(item) { item.uri.clone() } else { item.cover.clone() }
+    if url.is_empty() { return "" }
+    if app.cover_paths.lookup(url) is .Some(saved) { return saved }
+    app.cover_paths.insert(url.clone(), "")
+    let _ = bus.art.send(Job { kind: "cover", path: url })
+    ""
+}
+
+priv fn current_time(app: App) -> u64 {
+    let time = app.player.position
+    if app.source != .Local && app.player.playing && app.position_at > 0 {
+        let now = clock_ms()
+        if now > app.position_at { time += now - app.position_at }
+    }
+    if app.player.track.duration > 0 { std.num.min(time, app.player.track.duration) } else { time }
+}

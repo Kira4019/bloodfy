@@ -1,0 +1,91 @@
+namespace bloodfy
+
+test "PKCE S256 interoperability and encoded return address" {
+    provide { Platform } {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        assert digest(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        assert url_encode(redirect_uri()) == "http%3A%2F%2F127.0.0.1%3A8989%2Flogin"
+    }
+}
+
+test "callback matches state, path, host and rejects duplicate state" {
+    let end = " HTTP/1.1\r\nHost: 127.0.0.1:8989\r\n\r\n"
+    assert login_code("GET /login?code=x%2By&state=xyz$end", "xyz") == .Some("x+y")
+    assert login_code("GET /login?code=x&state=no$end", "xyz").is_none()
+    assert login_code("GET /login?code=x&state=xyz&state=xyz$end", "xyz").is_none()
+    assert login_code("GET /login?error=access_denied&state=xyz$end", "xyz") == .Some("")
+    assert login_code("GET /?code=x&state=xyz$end", "xyz").is_none()
+    assert login_code("GET /login?code=x&state=xyz HTTP/1.1\r\nHost: example.com\r\n\r\n", "xyz").is_none()
+}
+
+test "refresh rotation retains the last valid grant" {
+    let a = Account {}
+    assert apply_grant(mut a, r#"{"access_token":"x","refresh_token":"r1","expires_in":3600}"#)
+    assert apply_grant(mut a, r#"{"access_token":"y","expires_in":3600}"#)
+    assert a.refresh == "r1"
+    assert !apply_grant(mut a, "{}")
+    assert a.access == "y"
+    assert apply_grant(mut a, r#"{"access_token":"z","refresh_token":"r2"}"#)
+    assert a.refresh == "r2"
+    let error = decode_http("{\n}\n429:42")
+    assert error.status == 429
+    assert error.retry == 42
+    assert error.body == "{\n}"
+}
+
+test "Spotify links are normalized and constrained to supported objects" {
+    let id = "abcdefghijABCDEFGHIJ12"
+    assert spotify_uri("https://open.spotify.com/intl-pt/track/$id?si=1") == "spotify:track:$id"
+    assert spotify_uri("spotify:album:$id") == "spotify:album:$id"
+    assert spotify_uri("https://other.example/track/$id").is_empty()
+    assert spotify_uri("spotify:track:abc").is_empty()
+    assert next_page("https://other.example/v1/me").is_empty()
+    assert next_page("https://api.spotify.com/v1/me/tracks?offset=20") == "/me/tracks?offset=20"
+}
+
+test "mixed playlist payloads retain order and unavailable rows" {
+    let data = r#"{"items":[{"item":{"type":"track","uri":"spotify:track:abcdefghijABCDEFGHIJ12","name":"A","duration_ms":2001,"artists":[{"name":"Um"},{"name":"Dois"}],"album":{"name":"Teste","images":[{"url":"https://i.scdn.co/a"}]}}},{"track":null},{"track":{"uri":"spotify:track:abcdefghijABCDEFGHIJ13","name":"B","is_playable":false}}],"next":null}"#
+    let page = decode_page(data, "")
+    assert page.items.len() == 2
+    assert page.items[0].artist == "Um, Dois"
+    assert page.items[0].duration == 2001
+    assert page.items[0].album == "Teste"
+    assert page.items[1].unavailable
+    assert !playable(page.items[1])
+    assert decode_page(r#"{"albums":{"items":[{"type":"album","uri":"spotify:album:abcdefghijABCDEFGHIJ14","name":"Álbum"}]}}"#, "albums").items.len() == 1
+}
+
+test "Web API player and device restrictions" {
+    let player = web_playback(r#"{"is_playing":true,"progress_ms":1200,"device":{"name":"Sala","id":"abc","volume_percent":31,"is_active":true},"item":{"uri":"spotify:episode:abcdefghijABCDEFGHIJ15","name":"Mensagem","type":"episode"}}"#)
+    assert player.playing && player.active
+    assert player.position == 1200
+    assert player.track.kind == "episode"
+    assert player.volume == 31
+    let devices = decode_devices(r#"{"devices":[{"id":"a","name":"Quarto","is_restricted":true},{"id":"b","name":"Sala"}]}"#)
+    assert devices.len() == 2
+    assert devices[0].unavailable
+    assert !devices[1].unavailable
+}
+
+
+test "Soloist commands accept supported controls and Spotify IDs only" {
+    assert solo_args("play", "file:///tmp/test.mp3").is_empty()
+    assert solo_args("previous", "") == ["prev"]
+    assert solo_args("volume", "101").is_empty()
+    assert solo_args("seek", "2000") == ["seek", "2000"]
+    assert solo_args("enqueue", "spotify:album:abcdefghijABCDEFGHIJ12").is_empty()
+    assert !valid_key("with spaces")
+}
+
+test "Soloist snapshot reads nested entity and compensates for elapsed time" {
+    let json = r#"{"status":"playing","is_active":true,"volume":48,"options":{"repeat":"context","shuffle":true},"position":{"position_ms":5000,"timestamp_ms":1000,"speed":1.0},"item":{"uri":"spotify:track:abcdefghijABCDEFGHIJ12","entity_type":"track","decorations":{"identity":{"name":"Sinal"},"playback":{"duration_ms":7000},"creators":[{"decorations":{"identity":{"name":"Teste"}}}]}}}"#
+    let state = solo_playback(json, 1600)
+    assert state.position == 5600
+    assert state.active && state.playing
+    assert state.track.artist == "Teste"
+    assert state.track.title == "Sinal"
+    assert solo_playback(json, 9300).position == 7000
+    assert state.repeat == "context"
+    assert state.shuffle
+    assert solo_queue(r#"{"upcoming":[{"item":{"uri":"spotify:track:abcdefghijABCDEFGHIJ12"}}]}"#).len() == 1
+}

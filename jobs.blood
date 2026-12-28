@@ -1,0 +1,239 @@
+namespace bloodfy
+
+priv struct Job {
+    kind: str
+    path: str = ""
+    method: str = "GET"
+    body: str = ""
+    key: str = ""
+    ticket: u64 = 0
+}
+
+priv struct Reply {
+    kind: str
+    key: str = ""
+    ticket: u64 = 0
+    text: str = ""
+    error: str = ""
+    page: Page = Page {}
+    player: Playback = Playback {}
+    saved: bool = false
+    lyrics: Lyrics = Lyrics {}
+}
+
+priv struct Bus {
+    api: std.sync.Channel<Job>
+    solo: std.sync.Channel<Job>
+    disk: std.sync.Channel<Job>
+    art: std.sync.Channel<Job>
+    replies: std.sync.Channel<Reply>
+    cancel: std.sync.Atomic<bool>
+    closing: std.sync.Atomic<bool>
+}
+
+priv fn open_bus() -> Bus {
+    Bus {
+        api: std.sync.Channel.new(0),
+        solo: std.sync.Channel.new(0),
+        disk: std.sync.Channel.new(0),
+        art: std.sync.Channel.new(0),
+        replies: std.sync.Channel.new(0),
+        cancel: std.sync.Atomic.new(false),
+        closing: std.sync.Atomic.new(false),
+    }
+}
+
+priv fn close_bus(bus: Bus) {
+    bus.cancel.store(true, .Release)
+    bus.closing.store(true, .Release)
+    bus.api.close()
+    bus.solo.close()
+    bus.disk.close()
+    bus.art.close()
+}
+
+priv fn release_bus(move bus: Bus) {
+    let Bus { api, solo, disk, art, replies, cancel, closing } = move bus
+    std.sync.Channel.release(move api)
+    std.sync.Channel.release(move solo)
+    std.sync.Channel.release(move disk)
+    std.sync.Channel.release(move art)
+    std.sync.Channel.release(move replies)
+    let _ = std.sync.Atomic.into_inner(move cancel)
+    let _ = std.sync.Atomic.into_inner(move closing)
+}
+
+priv fn publish_reply(bus: Bus, move reply: Reply) needs { Platform } {
+    let _ = bus.replies.send(move reply)
+    Platform.wake_ui(0)
+}
+
+priv fn api_job(mut account: Account, job: Job, cancel: std.sync.Atomic<bool>) -> Reply
+    needs { std.sys.Process, std.sys.Random, Loopback, Platform } {
+    let reply = Reply { kind: job.kind.clone(), key: job.key.clone(), ticket: job.ticket }
+    if job.kind == "logout" {
+        if !forget_account(mut account) { reply.error = "A sessão fechou. Confira o chaveiro para remover o acesso salvo." }
+        return reply
+    }
+    if job.kind == "login" {
+        reply.error = sign_in(mut account, job.key, cancel)
+        if !reply.error.is_empty() { return reply }
+    }
+    if job.kind == "restore" {
+        account = restore_account(job.key)
+        if account.refresh.is_empty() {
+            reply.error = "Entre para conectar sua conta do Spotify."
+            return reply
+        }
+    }
+    let path = if job.kind == "login" || job.kind == "restore" { "/me" } else { job.path.clone() }
+    if job.kind == "toggle_saved" {
+        let state = spotify_api(mut account, "GET", "/me/library/contains?uris=${url_encode(job.key)}", "")
+        reply.error = access_error(state)
+        if !reply.error.is_empty() { return reply }
+        let flags = std.json.decode<Vec<bool>>(state.body) ?? []
+        if flags.len() != 1 {
+            reply.error = "Não foi possível confirmar o estado da biblioteca."
+            return reply
+        }
+        let saved = flags[0]
+        let change = spotify_api(mut account, if saved { "DELETE" } else { "PUT" }, path, "")
+        reply.error = access_error(change)
+        reply.kind = if saved { "unsaved" } else { "saved" }
+        return reply
+    }
+    let result = spotify_api(mut account, job.method, path, job.body)
+    reply.error = access_error(result)
+    if !reply.error.is_empty() { return reply }
+    reply.saved = account.saved
+    match job.kind {
+        "login" | "restore" => {
+            let json = std.json.Cursor.new(result.body)
+            reply.text = json.str_or("display_name", "Spotify") ?? "Spotify"
+        },
+        "catalog" | "my_lists" | "home" | "more" => {
+            reply.page = decode_page(result.body, job.key)
+            reply.error = reply.page.error.clone()
+        },
+        "devices" => { reply.page.items = decode_devices(result.body) },
+        "web_now" => { reply.player = web_playback(result.body) },
+        "web_queue" => { reply.page.items = web_queue(result.body) },
+        "membership" | "added" | "removed" | "created" | "renamed" | "reordered" => { reply.text = result.body },
+        _ => {},
+    }
+    reply
+}
+
+priv fn api_worker(bus: Bus) needs { std.sys.Process, std.sys.Random, Loopback, Platform } {
+    let account = Account {}
+    while !bus.closing.load(.Acquire) {
+        let job = bus.api.recv() catch { std.sync.ChannelClosed { .. } => { break } }
+        let result = api_job(mut account, job, bus.cancel)
+        publish_reply(bus, move result)
+    }
+}
+
+priv fn solo_worker(bus: Bus, paths: Paths) needs { std.sys.Process, std.sys.Fs, Platform } {
+    let child: u64 = 0
+    defer { stop_soloist(child) }
+    while !bus.closing.load(.Acquire) {
+        let job = bus.solo.recv() catch { std.sync.ChannelClosed { .. } => { break } }
+        let reply = Reply { kind: job.kind.clone(), ticket: job.ticket }
+        match job.kind {
+            "solo_install" => {
+                if child != 0 {
+                    stop_soloist(child)
+                    child = 0
+                }
+                reply.error = install_soloist(paths)
+                if reply.error.is_empty() { reply.text = solo_version(paths) }
+            },
+            "solo_setup" | "solo_start" => {
+                if child != 0 {
+                    stop_soloist(child)
+                    child = 0
+                }
+                if job.kind == "solo_setup" { reply.error = setup_soloist(paths, job.body) }
+                if reply.error.is_empty() {
+                    let volume = std.num.parse_u64(job.path) ?? 40
+                    child = start_soloist(paths, volume, job.key == "normalize")
+                    reply.text = solo_version(paths)
+                    if child == 0 { reply.error = "Falha ao iniciar o Soloist. Instale ou atualize o player." }
+                }
+            },
+            "solo_stop" => {
+                stop_soloist(child)
+                child = 0
+            },
+            "solo_now" => {
+                if child != 0 {
+                    if solo_command(paths, "now", "") is .Some(json) {
+                        reply.player = solo_playback(json, Platform.time().to_u64() / 1000)
+                        reply.text = "ready"
+                    } else if solo_command(paths, "status", "").is_some() {
+                        reply.text = "pair"
+                    } else {
+                        reply.text = "offline"
+                    }
+                }
+            },
+            "solo_queue" => {
+                if solo_command(paths, "queue", "") is .Some(json) {
+                    reply.page.items = solo_queue(json)
+                } else {
+                    reply.error = "Pareie o Bloodfy para ler a fila do Soloist."
+                }
+            },
+            "solo_control" => {
+                if child == 0 || solo_command(paths, job.path, job.body).is_none() {
+                    reply.error = "Soloist indisponível. Confira o pareamento em Dispositivos."
+                }
+            },
+            _ => {},
+        }
+        publish_reply(bus, move reply)
+    }
+}
+
+priv fn disk_worker(bus: Bus, paths: Paths) needs { std.sys.Fs, std.sys.Process, Tags, Platform, std.Unsafe } {
+    while true {
+        let job = bus.disk.recv() catch { std.sync.ChannelClosed { .. } => { break } }
+        let result = Reply { kind: job.kind.clone(), key: job.path.clone(), ticket: job.ticket }
+        match job.kind {
+            "session" | "collection" => {
+                let path = if job.kind == "session" { "${paths.config}/session.json" } else { "${paths.data}/library.json" }
+                if save_text(path, job.body) { continue }
+                result.error = "Não foi possível salvar os dados em $path."
+            },
+            "folder" | "file" => {
+                if bus.closing.load(.Acquire) { continue }
+                if job.kind == "folder" {
+                    result.page.items = scan_folder(job.path)
+                } else if supported_file(job.path) {
+                    result.page.items.push(file_metadata(job.path, ""))
+                }
+                if result.page.items.is_empty() { result.error = "Nenhum arquivo de áudio compatível encontrado." }
+            },
+            "lyrics" => {
+                if bus.closing.load(.Acquire) { continue }
+                let lrc = std.path.with_extension(job.path, "lrc") ?? ""
+                let txt = std.path.with_extension(job.path, "txt") ?? ""
+                let raw = read_text(lrc, 524288)
+                if raw.is_empty() { raw = read_text(txt, 524288) }
+                result.lyrics = read_lyrics(raw)
+                if result.lyrics.lines.is_empty() && !result.lyrics.instrumental {
+                    result.lyrics = read_lyrics(embedded_lyrics(job.path))
+                }
+                if result.lyrics.lines.is_empty() && !result.lyrics.instrumental && raw.is_empty() && ((std.sys.Fs.exists(lrc) ?? false) || (std.sys.Fs.exists(txt) ?? false)) {
+                    result.lyrics.error = "Não foi possível ler a letra. Confira se o arquivo UTF-8 tem conteúdo e até 512 KiB."
+                }
+            },
+            "browser" => {
+                if command_output("xdg-open", [job.path.clone()], 6000).is_some() { continue }
+                result.error = "Falha ao abrir o navegador."
+            },
+            _ => {},
+        }
+        publish_reply(bus, move result)
+    }
+}

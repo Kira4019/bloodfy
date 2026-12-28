@@ -1,0 +1,294 @@
+namespace bloodfy
+
+priv const CSS_LIMIT: u64 = 131072
+priv const CSS_THEME_LIMIT: u64 = 24
+
+@derive(std.Json)
+priv struct CssTheme {
+    name: str = ""
+    css: str = ""
+    source: str = ""
+}
+
+priv fn css_without_comments(css: str) -> str {
+    if !css.contains("/*") { return css.clone() }
+    let input: [u8] = css
+    let plain = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let comment = false
+    while i < input.len {
+        if i + 1 < input.len && input[i] == 47 && input[i + 1] == 42 && !comment {
+            comment = true
+            i += 2
+        } else if i + 1 < input.len && input[i] == 42 && input[i + 1] == 47 && comment {
+            comment = false
+            i += 2
+        } else {
+            if !comment { plain.push_byte(input[i]) }
+            i += 1
+        }
+    }
+    plain.to_str() ?? ""
+}
+
+priv fn css_has_references(css: str) -> bool {
+    let text = std.text.lower(css).replace(" ", "").replace("\t", "").replace("\n", "")
+        .replace("\r", "").replace("\x0c", "")
+    text.contains("@import") || text.contains("url(") || text.contains("image(") || text.contains("image-set(") ||
+        text.contains("-gtk-recolor(") || text.contains("file:") || text.contains("resource:")
+}
+
+priv fn css_local_only(css: str) -> bool {
+    !css.trim().is_empty() && css.len() <= CSS_LIMIT && !css.contains("\\") &&
+        !css_has_references(css) && !css_has_references(css_without_comments(css))
+}
+
+@c_fn("bf_theme_css_error")
+priv fn theme_css_error(provider: u64, _section: u64, error: u64, _data: u64) {
+    provide { Gtk, std.Unsafe } {
+        if error != 0 && std.ffi.Ptr.from_raw<u32>(error).read() != Gtk.css_warning_quark() {
+            set_data(provider, c"bloodfy-css-error", "1")
+        }
+    }
+}
+
+priv fn theme_css_valid(css: str) -> bool needs { Gtk, Platform } {
+    if !css_local_only(css) { return false }
+    provide { std.mem.Arena } {
+        let .Some(source) = (try std.ffi.CStr.from_str(css)).ok() else { return false }
+        let provider = Gtk.provider()
+        defer Platform.unref(provider)
+        let _ = Gtk.connect(provider, c"parsing-error", Gtk.css_error_fn().raw(), 0, 0, 0)
+        Gtk.load_css(provider, source)
+        (Gtk.data(provider, c"bloodfy-css-error") ?? "").is_empty()
+    }
+}
+
+priv fn selected_theme_css(prefs: Preferences) -> str {
+    if !prefs.css_enabled || prefs.css_slot >= prefs.css_themes.len() { return "" }
+    let css = prefs.css_themes[prefs.css_slot].css
+    if css_local_only(css) { css.clone() } else { "" }
+}
+
+priv fn valid_theme_url(url: str) -> bool {
+    let host = url.strip_prefix("https://") ?? ""
+    let first = host.split("/").get(0) ?? ""
+    url.len() <= 2048 && !first.is_empty() && !host.contains("@") &&
+        !host.contains(" ") && !host.contains("\t") && !host.contains("\n") &&
+        !host.contains("\r") && !host.contains("\\")
+}
+
+priv fn download_theme_css(url: str) -> str needs { std.sys.Process } {
+    if !valid_theme_url(url) { return "" }
+    command_output("curl", [
+        "-q", "--silent", "--fail", "--globoff", "--proto", "=https",
+        "--connect-timeout", "4", "--max-time", "8", "--max-filesize", "131072", "--url", url.clone()
+    ], 9500) ?? ""
+}
+
+priv fn theme_source_name(source: str, fallback: str) -> str {
+    let path = source.split("?").get(0) ?? ""
+    let leaf = std.path.file_name(path) ?? ""
+    let name = (leaf.strip_suffix(".css") ?? leaf.clone()).trim()
+    if name.is_empty() || name.len() > 96 { fallback.clone() } else { name }
+}
+
+priv fn save_theme(mut app: App, name: str, css: str, source: str) needs { Gtk, Platform } {
+    if !theme_css_valid(css) {
+        notify(mut app, "CSS inválido. Use até 128 KiB e evite importações, URLs e escapes.")
+        return
+    }
+    let prefs = app.session.preferences
+    let slot = prefs.css_themes.len()
+    if !source.is_empty() {
+        for i in 0..prefs.css_themes.len() {
+            if prefs.css_themes[i].source == source { slot = i; break }
+        }
+    }
+    if slot == prefs.css_themes.len() && slot >= CSS_THEME_LIMIT {
+        notify(mut app, "Remova um dos 24 temas instalados antes de instalar outro.")
+        return
+    }
+    let theme = CssTheme { name: name.clone(), css: css.clone(), source: source.clone() }
+    if slot == prefs.css_themes.len() { app.session.preferences.css_themes.push(theme) }
+    else { app.session.preferences.css_themes[slot] = theme }
+    app.session.preferences.css_slot = slot
+    app.session.preferences.css_enabled = true
+    app.css_seen = css.clone()
+    refresh_style(app)
+    app.save_session = true
+    if app.route.page == "settings" || app.route.page == "themes" { app.redraw = true }
+    notify(mut app, "Tema aplicado.")
+}
+
+priv fn import_theme_file(mut app: App, path: str) needs { Gtk, Platform, std.sys.Fs } {
+    if !path.starts_with("/") || !std.text.lower(path).ends_with(".css") {
+        notify(mut app, "Escolha um arquivo .css local.")
+        return
+    }
+    let css = read_text(path, CSS_LIMIT)
+    if css.is_empty() {
+        notify(mut app, "Não foi possível ler o arquivo CSS em UTF-8.")
+        return
+    }
+    save_theme(mut app, theme_source_name(path, "Tema local"), css, path)
+}
+
+priv fn accept_theme_download(mut app: App, reply: Reply) needs { Gtk, Platform } {
+    if !app.css_download { return }
+    app.css_download = false
+    if app.route.page == "settings" || app.route.page == "themes" { app.redraw = true }
+    if reply.text.is_empty() {
+        notify(mut app, "Não foi possível obter o CSS por HTTPS.")
+        return
+    }
+    save_theme(mut app, theme_source_name(reply.key, "Tema HTTPS"), reply.text, reply.key)
+}
+
+priv fn watch_theme(mut app: App, now: u64) needs { Gtk, Platform, std.sys.Fs } {
+    let prefs = app.session.preferences
+    if !prefs.css_watch || !prefs.css_enabled || prefs.css_slot >= prefs.css_themes.len() || now < app.css_watch_at { return }
+    app.css_watch_at = now + 1200
+    let theme = prefs.css_themes[prefs.css_slot]
+    if !theme.source.starts_with("/") { return }
+    let css = read_text(theme.source, CSS_LIMIT)
+    if css.is_empty() || css == theme.css || css == app.css_seen { return }
+    app.css_seen = css.clone()
+    if !theme_css_valid(css) {
+        notify(mut app, "A alteração no arquivo CSS é inválida. O último tema válido continua ativo.")
+        return
+    }
+    if app.route.page == "themes" && app.ui.css_editor != 0 {
+        if css_editor_text(app.ui.css_editor) == theme.css { css_set_editor(app.ui.css_editor, css) }
+    }
+    app.session.preferences.css_themes[prefs.css_slot].css = css.clone()
+    refresh_style(app)
+    app.save_session = true
+}
+
+priv fn css_set_editor(view: u64, css: str) needs { Gtk } {
+    provide { std.mem.Arena } {
+        Gtk.text_set(Gtk.text_buffer(view), std.ffi.CStr.from_str(css) ?? c"", -1)
+    }
+}
+
+priv fn css_editor_text(view: u64) -> str needs { Gtk, Platform } {
+    if view == 0 { return "" }
+    let buffer = Gtk.text_buffer(view)
+    let begin: [u64; 12] = [0; 12]
+    let end: [u64; 12] = [0; 12]
+    Gtk.text_bounds(buffer, mut begin, mut end)
+    let .Some(text) = Gtk.text_contents(buffer, begin, end, 1) else { return "" }
+    defer Platform.free(text.as_ptr())
+    if text.len() > CSS_LIMIT { return "" }
+    text.to_str() ?? ""
+}
+
+priv fn export_css(path: str, css: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || !std.text.lower(path).ends_with(".css") { return false }
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { .. } => { return false } }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.write_all(fd, css)).is_ok()
+}
+
+priv fn theme_manager_action(mut app: App, bus: Bus, op: str, value: str) needs { Gtk, Platform, std.sys.Fs } {
+    let prefs = app.session.preferences
+    let slot = prefs.css_slot
+    let has_theme = slot < prefs.css_themes.len()
+    match op {
+        "css-picker" => { choose_theme_file(app.ui.window, app.ui.queue); return },
+        "css-file" => { import_theme_file(mut app, value); return },
+        "css-url" => {
+            if app.ui.css_input == 0 || app.css_download { return }
+            let url = (Gtk.text(app.ui.css_input) ?? "").trim()
+            if !valid_theme_url(url) { notify(mut app, "Informe um endereço HTTPS sem credenciais."); return }
+            app.css_pending_url = url
+            app.redraw = true
+            return
+        },
+        "css-cancel" => { app.css_pending_url = ""; app.redraw = true; return },
+        "css-confirm" => {
+            let url = app.css_pending_url.clone()
+            if app.css_download || !valid_theme_url(url) { return }
+            app.css_pending_url = ""
+            app.css_download = true
+            let _ = bus.art.send(Job { kind: "css-download", path: url })
+            app.redraw = true
+            return
+        },
+        "css-select" => {
+            let index = std.num.parse_u64(value) ?? std.u64.MAX
+            if index >= prefs.css_themes.len() { return }
+            app.session.preferences.css_slot = index
+            app.session.preferences.css_enabled = true
+        },
+        "css-new" => {
+            app.session.preferences.css_slot = std.u64.MAX
+        },
+        "css-save" => {
+            let css = css_editor_text(app.ui.css_editor)
+            if !theme_css_valid(css) {
+                notify(mut app, "CSS inválido. Use até 128 KiB e evite importações, URLs e escapes.")
+                return
+            }
+            let name = if app.ui.css_name == 0 { "" } else { (Gtk.text(app.ui.css_name) ?? "").trim() }
+            if has_theme {
+                if !name.is_empty() && name.len() <= 96 { app.session.preferences.css_themes[slot].name = name.clone() }
+                app.session.preferences.css_themes[slot].css = css
+                app.session.preferences.css_watch = false
+                app.session.preferences.css_enabled = true
+                notify(mut app, "Alterações aplicadas.")
+            } else {
+                let name = if name.is_empty() || name.len() > 96 { "Tema ${prefs.css_themes.len() + 1}" } else { name }
+                save_theme(mut app, name, css, "")
+                return
+            }
+        },
+        "css-reload" if has_theme => {
+            let source = prefs.css_themes[slot].source.clone()
+            if source.starts_with("/") { import_theme_file(mut app, source) }
+            else if valid_theme_url(source) { app.css_pending_url = source.clone(); app.redraw = true }
+            return
+        },
+        "css-export" if has_theme && app.ui.css_export != 0 => {
+            let path = (Gtk.text(app.ui.css_export) ?? "").trim()
+            let ok = export_css(path, prefs.css_themes[slot].css)
+            notify(mut app, if ok { "Arquivo CSS exportado." } else { "Use um caminho absoluto .css que ainda não exista." })
+            return
+        },
+        "css-copy" if has_theme => {
+            copy_text(prefs.css_themes[slot].css)
+            notify(mut app, "CSS copiado.")
+            return
+        },
+        "css-toggle" if has_theme => { app.session.preferences.css_enabled = !prefs.css_enabled },
+        "css-watch" if has_theme && prefs.css_themes[slot].source.starts_with("/") => {
+            app.session.preferences.css_watch = !prefs.css_watch
+        },
+        "css-delete" if has_theme => {
+            let _ = try app.session.preferences.css_themes.remove(slot)
+            app.session.preferences.css_slot = std.u64.MAX
+        },
+        "css-default" => {
+            app.session.preferences.css_slot = std.u64.MAX
+            app.session.preferences.css_enabled = false
+            app.session.preferences.css_watch = false
+        },
+        _ => { return },
+    }
+    app.css_seen = ""
+    refresh_style(app)
+    app.save_session = true
+    app.redraw = true
+}
+
+test "external themes reject asset references including escaped and separated spellings" {
+    assert css_local_only(".bloodfy button { color: #754198; }")
+    assert !css_local_only("@IMPORT 'file:///tmp/theme.css';")
+    assert !css_local_only(".bloodfy { background-image: u/**/rl ( 'https://example.com/a.png' ); }")
+    assert !css_local_only(".bloodfy { background-image: u\\72l(foo); }")
+    assert !css_local_only("")
+    assert valid_theme_url("https://example.com/theme.css")
+    assert !valid_theme_url("https://example.com@localhost/theme.css")
+    assert !valid_theme_url("http://example.com/theme.css")
+}

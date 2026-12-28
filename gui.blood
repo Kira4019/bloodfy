@@ -1,0 +1,235 @@
+namespace bloodfy
+
+@derive(Copy)
+priv struct Ui {
+    window: u64
+    queue: u64
+    provider: u64
+    brand: u64
+    navigation: u64
+    menu: u64
+    back: u64
+    forward: u64
+    search: u64
+    account: u64
+    sidebar: u64
+    body: u64
+    drawer: u64
+    page: u64
+    scroll: u64
+    banner: u64
+    message: u64
+    deck: u64
+    current: u64
+    heart: u64
+    play: u64
+    shuffle: u64
+    repeat: u64
+    position: u64
+    elapsed: u64
+    duration: u64
+    volume: u64
+    mute: u64
+    extras: u64
+    queue_button: u64
+    detail: u64 = 0
+    key: u64 = 0
+    appearance_field: u64 = 0
+    theme_url: u64 = 0
+    css_name: u64 = 0
+    css_input: u64 = 0
+    css_editor: u64 = 0
+    css_export: u64 = 0
+    gains: [u64; 10] = [0; 10]
+}
+
+priv fn create_ui(prefs: Preferences) -> Ui needs { Gtk, Canvas } {
+    let window = Gtk.window()
+    let queue = Gtk.queue()
+    Gtk.title(window, c"Bloodfy")
+    Gtk.size(window, 1220, 790)
+    Gtk.hide_on_close(window, 1)
+    Gtk.add_class(window, c"bloodfy")
+    let provider = Gtk.provider()
+    style_window(provider, prefs)
+    Gtk.apply_css(Gtk.display(), provider, 800)
+    bind_keys(window, queue)
+
+    let handle = Gtk.handle()
+    let header = row(0, 9, "header")
+    Gtk.handle_child(handle, header)
+    Gtk.titlebar(window, handle)
+    let menu = icon_button(header, queue, "open-menu", "Menu", "page:menu", "")
+    let brand = row(header, 7, "top-logo")
+    Gtk.request(brand, 172, -1)
+    let _ = artwork(brand, 28, 28, 1)
+    let _ = label(brand, "Bloodfy", "brand")
+    let navigation = row(header, 0, "history-controls")
+    let back = icon_button(navigation, queue, "go-previous", "Voltar  Alt+←", "back", "")
+    let forward = icon_button(navigation, queue, "go-next", "Avançar  Alt+→", "forward", "")
+    let search = input(header, queue, "Buscar músicas, álbuns ou colar link", "", "search")
+    Gtk.entry_icon(search, 0, c"edit-find-symbolic")
+    Gtk.add_class(search, c"search")
+    let account = action_button(header, queue, "avatar-default", "Entrar", "page:account", "soft")
+    let controls = Gtk.controls(1)
+    Gtk.decoration(controls, c":minimize,maximize,close")
+    Gtk.append(header, controls)
+
+    let root = col(0, 0, "shell")
+    Gtk.root(window, root)
+    let banner = row(root, 8, "notice")
+    let message = line(banner, "", "")
+    let _ = icon_button(banner, queue, "window-close", "Fechar mensagem", "dismiss", "tight")
+    Gtk.show(banner, 0)
+    let body = row(root, 9, "shell-body")
+    Gtk.grow(body, 1)
+    let sidebar = col(body, 4, "sidebar")
+    Gtk.request(sidebar, 184, -1)
+    Gtk.expand(sidebar, 0)
+    let page = col(0, 16, "page")
+    let paned = Gtk.paned(0)
+    Gtk.expand(paned, 1)
+    Gtk.paned_resize_end(paned, 0)
+    Gtk.paned_shrink_start(paned, 0)
+    Gtk.paned_shrink_end(paned, 0)
+    Gtk.append(body, paned)
+    let scroll = scroll_box(0, page)
+    Gtk.add_class(scroll, c"content-panel")
+    Gtk.paned_start(paned, scroll)
+    let drawer = col(0, 10, "drawer")
+    Gtk.paned_end(paned, drawer)
+    Gtk.request(drawer, 272, -1)
+    Gtk.expand(drawer, 0)
+    Gtk.show(drawer, 0)
+
+    let deck = row(root, 12, "deck")
+    Gtk.grow(deck, 0)
+    let track = row(deck, 2, "deck-track")
+    Gtk.expand(track, 0)
+    let current = button(track, queue, "page:now", "tight deck-current")
+    Gtk.request(current, 185, -1)
+    Gtk.expand(current, 0)
+    let heart = icon_button(track, queue, "non-starred", "Salvar música", "like-current", "")
+    let middle = col(deck, 3, "deck-middle")
+    Gtk.expand(middle, 1)
+    let transport = row(middle, 4, "deck-transport")
+    Gtk.align(transport, 3)
+    let shuffle = icon_button(transport, queue, "media-playlist-shuffle", "Aleatório  Ctrl+S", "shuffle", "")
+    let _ = icon_button(transport, queue, "media-skip-backward", "Anterior  Ctrl+←", "previous", "")
+    let play = icon_button(transport, queue, "media-playback-start", "Tocar ou pausar  Espaço", "toggle", "play")
+    Gtk.pixels(Gtk.first(play), 20)
+    let _ = icon_button(transport, queue, "media-skip-forward", "Próxima  Ctrl+→", "next", "")
+    let repeat = icon_button(transport, queue, "media-playlist-repeat", "Repetição  Ctrl+R", "repeat", "")
+    let progress = row(middle, 7, "deck-scrubber")
+    let elapsed = label(progress, "0:00", "time")
+    let position = Gtk.slider(0, 0.0, 10000.0, 1.0)
+    Gtk.expand(position, 1)
+    listen(position, queue, c"value-changed", "seek")
+    Gtk.append(progress, position)
+    let duration = label(progress, "0:00", "time")
+    Gtk.request(elapsed, 37, -1)
+    Gtk.request(duration, 37, -1)
+    Gtk.xalign(duration, 1.0)
+    let options = row(deck, 2, "deck-tools")
+    Gtk.valign(options, 3)
+    let extras = row(options, 1, "deck-extras")
+    let _ = icon_button(extras, queue, "media-view-subtitles", "Painel de letras", "lyric-panel", "")
+    let _ = icon_button(extras, queue, "audio-speakers", "Dispositivos", "page:devices", "")
+    let queue_button = icon_button(options, queue, "view-list", "Fila", "drawer", "")
+    let mute = icon_button(options, queue, "audio-volume-high", "Silenciar  Ctrl+M", "mute", "")
+    let volume = Gtk.slider(0, 0.0, 100.0, 1.0)
+    Gtk.request(volume, 84, -1)
+    listen(volume, queue, c"value-changed", "volume")
+    Gtk.append(options, volume)
+    let _ = icon_button(options, queue, "view-restore", "Alternar miniplayer", "mini", "")
+    Ui {
+        window, queue, provider, brand, navigation, menu, back, forward, search, account, sidebar,
+        body, drawer, page, scroll, banner, message, deck, current, heart, play, shuffle,
+        repeat, position, elapsed, duration, volume, mute, extras, queue_button,
+    }
+}
+
+priv fn close_ui(ui: Ui) needs { Gtk, Platform } {
+    Gtk.destroy(ui.window)
+    while !receive_event(ui.queue).is_empty() {}
+    Gtk.release(ui.queue)
+    Platform.unref(ui.provider)
+}
+
+priv fn update_time(app: App) needs { Gtk } {
+    let pos = current_time(app)
+    let length = app.player.track.duration
+    let ui = app.ui
+    if app.seek_at == 0 {
+        set_label(ui.elapsed, duration_text(pos))
+        set_label(ui.duration, duration_text(length))
+        let percent = if length > 0 { 10000.0 * pos.to_f64() / length.to_f64() } else { 0.0 }
+        set_slider(ui.position, percent)
+    }
+}
+
+priv fn draw_deck(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
+    let ui = app.ui
+    let item = app.player.track.clone()
+    let active = !item.uri.is_empty()
+    let content = row(0, 9, "deck-identity")
+    let path = art_path(mut app, bus, item, true)
+    draw_cover(content, path, if app.mini { 38 } else { 46 }, "ruby")
+    let details = col(content, 3, "")
+    Gtk.valign(details, 3)
+    let title = if active { title_of(item) } else { "Nada tocando" }
+    let artist = if active { item.artist.clone() } else { "" }
+    let _ = line(details, title, "title")
+    if !artist.is_empty() { let _ = line(details, artist, "secondary") }
+    Gtk.child(ui.current, content)
+    tooltip(ui.current, title)
+    let liked = is_saved(app, item)
+    Gtk.sensitive(ui.heart, flag(active))
+    set_icon(ui.heart, if liked { "starred" } else { "non-starred" })
+    mark(ui.heart, c"active", liked)
+    set_icon(ui.play, if app.player.playing { "media-playback-pause" } else { "media-playback-start" })
+    let prefs = app.session.preferences.clone()
+    set_icon(ui.repeat, if prefs.repeat == "track" { "media-playlist-repeat-song" } else { "media-playlist-repeat" })
+    mark(ui.repeat, c"active", prefs.repeat != "off")
+    mark(ui.shuffle, c"active", prefs.shuffle)
+    mark(ui.queue_button, c"active", app.drawer && !app.lyric_panel)
+    set_icon(ui.mute, if prefs.muted || prefs.volume == 0 { "audio-volume-muted" } else if prefs.volume < 50 { "audio-volume-low" } else { "audio-volume-high" })
+    Gtk.sensitive(ui.position, flag(active && item.duration > 0))
+    if app.volume_at == 0 { set_slider(ui.volume, prefs.volume.to_f64()) }
+    update_time(app)
+}
+
+priv fn layout_size(mut app: App) needs { Gtk } {
+    let width = Gtk.width(app.ui.window)
+    if width < 1 { return }
+    let narrow = width < 1120
+    let tiny = width < 790
+    if narrow != app.narrow || tiny != app.tiny {
+        app.narrow = narrow
+        app.tiny = tiny
+        refresh_all(mut app)
+    }
+}
+
+priv fn adjust_ui(app: App) needs { Gtk } {
+    let ui = app.ui
+    mark(ui.window, c"mini", app.mini)
+    mark(ui.window, c"compact", app.tiny)
+    Gtk.show(ui.menu, flag(app.tiny && !app.mini))
+    Gtk.show(ui.navigation, flag(!app.tiny && !app.mini))
+    Gtk.show(ui.search, flag(!app.mini))
+    Gtk.show(ui.account, flag(!app.mini && !app.tiny))
+    Gtk.show(ui.body, flag(!app.mini))
+    Gtk.show(ui.sidebar, flag(!app.tiny && (!app.narrow || !app.drawer)))
+    Gtk.show(ui.drawer, flag(app.drawer))
+    Gtk.show(ui.scroll, flag(!app.tiny || !app.drawer))
+    Gtk.show(ui.extras, flag(!app.tiny && !app.mini))
+    Gtk.show(ui.volume, flag(!app.tiny && !app.mini))
+    Gtk.show(ui.heart, flag(!app.tiny && !app.mini))
+    Gtk.expand(ui.brand, flag(app.mini))
+    Gtk.request(ui.brand, if app.tiny { 114 } else { 172 }, -1)
+    Gtk.request(ui.current, if app.mini { 144 } else if app.tiny { 151 } else { 202 }, -1)
+    Gtk.sensitive(ui.back, flag(!app.back.is_empty()))
+    Gtk.sensitive(ui.forward, flag(!app.forward.is_empty()))
+    set_label(Gtk.last(Gtk.first(ui.account)), if app.online { "Minha conta" } else { "Entrar" })
+}

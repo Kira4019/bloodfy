@@ -1,0 +1,262 @@
+namespace bloodfy
+
+// A local item's URI is its absolute filename. Spotify items keep their native URI.
+@derive(std.Json, Eq)
+priv struct Track {
+    uri: str = ""
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    cover: str = ""
+    duration: u64 = 0
+    artist_uri: str = ""
+    album_uri: str = ""
+    kind: str = "track"
+    unavailable: bool = false
+}
+
+priv fn is_file(track: Track) -> bool {
+    track.uri.starts_with("/")
+}
+
+priv fn playable(track: Track) -> bool {
+    !track.unavailable && !track.uri.is_empty() && (track.kind == "track" || track.kind == "episode")
+}
+
+priv fn title_of(item: Track) -> str {
+    if item.title.is_empty() { item.uri.clone() } else { item.title.clone() }
+}
+
+priv fn duration_text(ms: u64) -> str {
+    let minutes = ms / 60000
+    let seconds = (ms / 1000) % 60
+    let tail = "${seconds / 10}${seconds % 10}"
+    if minutes < 60 { return "$minutes:$tail" }
+    let rest = minutes % 60
+    "${minutes / 60}:${rest / 10}${rest % 10}:$tail"
+}
+
+priv fn track_index(items: Vec<Track>, uri: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].uri == uri { return .Some(i) }
+    }
+    .None
+}
+
+priv fn add_unique(mut items: Vec<Track>, item: Track) -> bool {
+    if item.uri.is_empty() || track_index(items, item.uri).is_some() { return false }
+    items.push(item.clone())
+    true
+}
+
+priv fn toggle_saved(mut items: Vec<Track>, item: Track) -> bool {
+    if track_index(items, item.uri) is .Some(index) {
+        let _ = try items.remove(index)
+        return false
+    }
+    if item.uri.is_empty() { return false }
+    let _ = try items.insert(0, item.clone())
+    true
+}
+
+priv fn fold(text: str) -> str {
+    std.text.lower(text)
+        .replace("á", "a").replace("ã", "a").replace("â", "a").replace("à", "a")
+        .replace("é", "e").replace("ê", "e").replace("í", "i").replace("ç", "c")
+        .replace("ó", "o").replace("ô", "o").replace("õ", "o").replace("ú", "u")
+}
+
+priv fn find_tracks(items: Vec<Track>, query: str) -> Vec<Track> {
+    let words = fold(query.trim()).split(" ")
+    let result: Vec<Track> = []
+    for item in items {
+        let haystack = fold("${item.title} ${item.artist} ${item.album}")
+        let matched = true
+        for word in words {
+            if !word.is_empty() && !haystack.contains(word) {
+                matched = false
+                break
+            }
+        }
+        if matched { result.push(item.clone()) }
+    }
+    result
+}
+
+@derive(std.Json)
+priv struct Playlist {
+    name: str
+    items: Vec<Track> = []
+}
+
+@derive(std.Json)
+priv struct Collection {
+    files: Vec<Track> = []
+    folders: Vec<str> = []
+    liked: Vec<Track> = []
+    recent: Vec<Track> = []
+    lists: Vec<Playlist> = []
+}
+
+priv fn create_list(mut library: Collection, name: str) -> bool {
+    let title = name.trim()
+    if title.is_empty() || title.len() > 256 { return false }
+    for list in library.lists {
+        if fold(title) == fold(list.name) { return false }
+    }
+    library.lists.push(Playlist { name: title })
+    true
+}
+
+priv fn remember(mut history: Vec<Track>, item: Track) {
+    if item.uri.is_empty() { return }
+    if track_index(history, item.uri) is .Some(index) {
+        let _ = try history.remove(index)
+    }
+    let _ = try history.insert(0, item.clone())
+    if history.len() > 200 { let _ = try history.pop() }
+}
+
+@derive(std.Json)
+priv struct Preferences {
+    volume: u64 = 60
+    muted: bool = false
+    theme: str = "dark"
+    client_id: str = ""
+    soloist: bool = false
+    equalizer: Vec<i64> = []
+    normalize: bool = false
+    repeat: str = "off"
+    shuffle: bool = false
+    accent: str = "ruby"
+    accent_hex: str = ""
+    background_hex: str = ""
+    panel_hex: str = ""
+    text_hex: str = ""
+    font_face: str = "system"
+    font_px: u64 = 14
+    radius: u64 = 12
+    stroke: u64 = 1
+    opacity: u64 = 0
+    density: i64 = 0
+    motion_ms: u64 = 150
+    motion_strength: u64 = 65
+    css_themes: Vec<CssTheme> = []
+    css_slot: u64 = std.u64.MAX
+    css_enabled: bool = true
+    css_watch: bool = false
+}
+
+@derive(std.Json)
+priv struct Queue {
+    current: Track = Track {}
+    position: u64 = 0
+    manual: Vec<Track> = []
+    context: Vec<Track> = []
+    index: u64 = 0
+    upcoming: Vec<u64> = []
+    history: Vec<Track> = []
+    label: str = ""
+}
+
+@derive(std.Json)
+priv struct Session {
+    preferences: Preferences = Preferences {}
+    queue: Queue = Queue {}
+}
+
+priv fn reorder(mut tracks: Vec<Track>, from: u64, to: u64) {
+    if from >= tracks.len() || to >= tracks.len() || from == to { return }
+    let item = tracks.remove(from) ?? Track {}
+    let _ = try tracks.insert(to, item)
+}
+
+priv fn shuffle_indices(mut order: Vec<u64>, seed: u64) {
+    let state = (seed % 2147483646) + 1
+    for i in 1..order.len() {
+        state = (state * 48271) % 2147483647
+        order.swap(i, state % (i + 1))
+    }
+}
+
+priv fn order_remaining(mut queue: Queue, shuffled: bool, seed: u64) {
+    queue.upcoming.clear()
+    for i in 0..queue.context.len() {
+        if i > queue.index || (shuffled && i != queue.index) {
+            if playable(queue.context[i]) { queue.upcoming.push(i) }
+        }
+    }
+    if shuffled { shuffle_indices(mut queue.upcoming, seed) }
+}
+
+priv fn start_context(mut queue: Queue, items: Vec<Track>, index: u64, label: str, prefs: Preferences) -> bool {
+    if index >= items.len() || !playable(items[index]) { return false }
+    queue.context = items.clone()
+    queue.index = index
+    queue.label = label.clone()
+    queue.history.clear()
+    queue.current = items[index].clone()
+    queue.position = 0
+    order_remaining(mut queue, prefs.shuffle, std.perf.now_ns())
+    true
+}
+
+priv fn enqueue(mut queue: Queue, item: Track, first: bool) {
+    if !playable(item) { return }
+    if first {
+        let _ = try queue.manual.insert(0, item.clone())
+    } else {
+        queue.manual.push(item.clone())
+    }
+}
+
+priv fn advance(mut queue: Queue, prefs: Preferences, natural: bool) -> bool {
+    if natural && prefs.repeat == "track" && playable(queue.current) {
+        queue.position = 0
+        return true
+    }
+    let next = Track {}
+    if !queue.manual.is_empty() {
+        next = queue.manual.remove(0) ?? Track {}
+    } else {
+        if queue.upcoming.is_empty() && prefs.repeat == "context" {
+            for i in 0..queue.context.len() {
+                if playable(queue.context[i]) { queue.upcoming.push(i) }
+            }
+            if prefs.shuffle { shuffle_indices(mut queue.upcoming, std.perf.now_ns()) }
+        }
+        if queue.upcoming.is_empty() { return false }
+        let index = queue.upcoming.remove(0) ?? queue.context.len()
+        if index >= queue.context.len() { return false }
+        queue.index = index
+        next = queue.context[index].clone()
+    }
+    if !playable(next) { return false }
+    if playable(queue.current) {
+        queue.history.push(queue.current.clone())
+        if queue.history.len() > 20 { let _ = try queue.history.remove(0) }
+    }
+    queue.current = next
+    queue.position = 0
+    true
+}
+
+priv fn previous_track(mut queue: Queue) {
+    if queue.position < 3000 && !queue.history.is_empty() {
+        let _ = try queue.manual.insert(0, queue.current.clone())
+        queue.current = queue.history.pop() ?? Track {}
+    }
+    queue.position = 0
+}
+
+priv fn queue_jump(mut queue: Queue, row: u64, prefs: Preferences) -> bool {
+    if row >= queue.manual.len() + queue.upcoming.len() { return false }
+    if row < queue.manual.len() {
+        queue.manual = queue.manual.slice(row, queue.manual.len())
+    } else {
+        let offset = row - queue.manual.len()
+        queue.manual.clear()
+        queue.upcoming = queue.upcoming.slice(offset, queue.upcoming.len())
+    }
+    advance(mut queue, prefs, false)
+}

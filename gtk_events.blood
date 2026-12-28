@@ -1,0 +1,129 @@
+namespace bloodfy
+
+priv fn send_event(queue: u64, message: str) needs { Gtk } {
+    if message.is_empty() { return }
+    provide { std.mem.Arena } {
+        let value = std.ffi.CStr.from_str(message) ?? c""
+        Gtk.push(queue, Gtk.dup(value))
+    }
+}
+
+priv fn receive_event(queue: u64) -> str needs { Gtk, Platform } {
+    let .Some(value) = Gtk.pop(queue) else { return "" }
+    defer Platform.free(value.as_ptr())
+    value.to_str() ?? ""
+}
+
+// Copy the action, never the widget. A redraw may destroy the originating button.
+@c_fn("bf_action")
+pub fn action_callback(widget: u64, queue: u64) {
+    provide { Gtk } {
+        if (Gtk.data(widget, c"updating") ?? "").is_empty() {
+            send_event(queue, Gtk.data(widget, c"action") ?? "")
+        }
+    }
+}
+
+priv fn set_data(widget: u64, name: std.ffi.CStr, value: str) needs { Gtk } {
+    provide { std.mem.Arena } {
+        let string = std.ffi.CStr.from_str(value) ?? c""
+        Gtk.put(widget, name, Gtk.dup(string), Gtk.free_fn().raw())
+    }
+}
+
+priv fn listen(widget: u64, queue: u64, signal: std.ffi.CStr, action: str) needs { Gtk } {
+    set_data(widget, c"action", action)
+    let _ = Gtk.connect(widget, signal, Gtk.action_fn().raw(), queue, 0, 0)
+}
+
+priv fn shortcut(key: u32, modifiers: u32) -> str {
+    let ctrl = modifiers & 4 != 0
+    let alt = modifiers & 8 != 0
+    if alt && key == 65361 { return "back" }
+    if alt && key == 65363 { return "forward" }
+    match key {
+        32 | 269025044 | 269025073 => "toggle",
+        269025046 => "previous",
+        269025047 => "next",
+        65307 => "escape",
+        65480 => "fullscreen",
+        65481 => "appearance-recover",
+        65361 if ctrl => "previous",
+        65363 if ctrl => "next",
+        65362 if ctrl => "louder",
+        65364 if ctrl => "quieter",
+        107 | 108 | 102 if ctrl => "focus-search",
+        110 if ctrl => "new-list",
+        109 if ctrl => "mute",
+        114 if ctrl => "repeat",
+        115 if ctrl => "shuffle",
+        113 if ctrl => "quit",
+        44 if ctrl => "page:settings",
+        _ => "",
+    }
+}
+
+@c_fn("bf_key")
+pub fn key_callback(_controller: u64, key: u32, _code: u32, modifiers: u32, queue: u64) -> i32 {
+    provide { Gtk } {
+        let action = shortcut(Gtk.key_lower(key), modifiers)
+        if action.is_empty() { return 0 }
+        send_event(queue, action)
+        return 1
+    }
+}
+
+priv fn bind_keys(window: u64, queue: u64) needs { Gtk } {
+    let keyboard = Gtk.keyboard()
+    // Bubble after the focused text input has handled printable keys.
+    Gtk.phase(keyboard, 2)
+    let _ = Gtk.connect(keyboard, c"key-pressed", Gtk.key_fn().raw(), queue, 0, 0)
+    Gtk.controller(window, keyboard)
+}
+
+priv fn choose_theme_file(window: u64, queue: u64) needs { Gtk } {
+    let dialog = Gtk.dialog(c"Importar tema GTK CSS", window, 0, c"Importar", c"Cancelar")
+    set_data(dialog, c"selector", "css-file")
+    let _ = Gtk.connect(dialog, c"response", Gtk.files_fn().raw(), queue, 0, 0)
+    Gtk.show_dialog(dialog)
+}
+
+priv fn choose_media(window: u64, queue: u64, folder: bool) needs { Gtk } {
+    let title = if folder { c"Adicionar pasta" } else { c"Abrir arquivos de áudio" }
+    let dialog = Gtk.dialog(title, window, if folder { 2 } else { 0 }, c"Adicionar", c"Cancelar")
+    Gtk.multiple(dialog, 1)
+    let _ = Gtk.connect(dialog, c"response", Gtk.files_fn().raw(), queue, 0, 0)
+    Gtk.show_dialog(dialog)
+}
+
+@c_fn("bf_files")
+pub fn files_callback(dialog: u64, response: i32, queue: u64) {
+    provide { Gtk, Platform } {
+        if response == -3 {
+            let files = Gtk.files(dialog)
+            let kind = Gtk.data(dialog, c"selector") ?? if Gtk.mode(dialog) == 2 { "folder" } else { "file" }
+            for i in 0..Gtk.count(files).to_u64() {
+                let file = Gtk.item(files, i.to_u32())
+                if Gtk.path(file) is .Some(p) {
+                    let path = p.to_str() ?? ""
+                    Platform.free(p.as_ptr())
+                    if path.starts_with("/") { send_event(queue, "$kind:$path") }
+                }
+                Platform.unref(file)
+            }
+            Platform.unref(files)
+        }
+        Gtk.close_dialog(dialog)
+        Platform.unref(dialog)
+    }
+}
+
+
+@c_fn("bf_deadline")
+priv fn deadline_callback(_data: u64) -> i32 { 1 }
+
+priv fn wait_for_ui(delay: u32) needs { Gtk } {
+    let source = Gtk.timeout(delay, Gtk.deadline_fn().raw(), 0)
+    defer { let _ = Gtk.remove_source(source) }
+    let _ = Gtk.step(0, 1)
+}

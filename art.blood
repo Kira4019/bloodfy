@@ -1,0 +1,247 @@
+namespace bloodfy
+
+extern service Canvas {
+    fn area() -> u64 = "gtk_drawing_area_new"
+    fn draw(area: u64, callback: u64, data: u64, notify: u64) = "gtk_drawing_area_set_draw_func"
+    @c_symbol("bf_draw") fn callback() -> std.ffi.CFn<fn(u64, u64, i32, i32, u64) -> ()>
+    fn color(cr: u64, r: f64, g: f64, b: f64, a: f64) = "cairo_set_source_rgba"
+    fn arc(cr: u64, x: f64, y: f64, r: f64, start: f64, end: f64) = "cairo_arc"
+    fn line(cr: u64, width: f64) = "cairo_set_line_width"
+    fn cap(cr: u64, cap: i32) = "cairo_set_line_cap"
+    fn move_to(cr: u64, x: f64, y: f64) = "cairo_move_to"
+    fn line_to(cr: u64, x: f64, y: f64) = "cairo_line_to"
+    fn stroke(cr: u64) = "cairo_stroke"
+    fn fill(cr: u64) = "cairo_fill"
+    fn translate(cr: u64, x: f64, y: f64) = "cairo_translate"
+    fn scale(cr: u64, x: f64, y: f64) = "cairo_scale"
+    fn rotate(cr: u64, a: f64) = "cairo_rotate"
+    fn save(cr: u64) = "cairo_save"
+    fn restore(cr: u64) = "cairo_restore"
+    fn pixbuf(path: std.ffi.CStr, width: i32, height: i32, preserve: i32, error: u64) -> u64 = "gdk_pixbuf_new_from_file_at_scale"
+    fn picture(pixbuf: u64) -> u64 = "gtk_picture_new_for_pixbuf"
+    fn pixbuf_width(pixbuf: u64) -> i32 = "gdk_pixbuf_get_width"
+    fn pixbuf_height(pixbuf: u64) -> i32 = "gdk_pixbuf_get_height"
+    fn pixbuf_stride(pixbuf: u64) -> i32 = "gdk_pixbuf_get_rowstride"
+    fn pixbuf_channels(pixbuf: u64) -> i32 = "gdk_pixbuf_get_n_channels"
+    fn pixbuf_bits(pixbuf: u64) -> i32 = "gdk_pixbuf_get_bits_per_sample"
+    fn pixbuf_bytes(pixbuf: u64) -> u64 = "gdk_pixbuf_get_byte_length"
+    fn pixbuf_pixels(pixbuf: u64) -> u64 = "gdk_pixbuf_read_pixels"
+}
+
+priv fn circle(cr: u64, x: f64, y: f64, radius: f64) needs { Canvas } {
+    Canvas.arc(cr, x, y, radius, 0.0, 6.283185307)
+    Canvas.fill(cr)
+}
+
+priv fn draw_mark(cr: u64) needs { Canvas } {
+    let bars: [f64; 5] = [4.0, 9.0, 13.0, 7.0, 3.0]
+    Canvas.cap(cr, 1)
+    Canvas.line(cr, 3.8)
+    for i in 0..5 {
+        let x = 5.6 * i.to_f64() - 11.2
+        Canvas.move_to(cr, x, -bars[i])
+        Canvas.line_to(cr, x, bars[i])
+        Canvas.stroke(cr)
+    }
+}
+
+priv fn draw_record(cr: u64) needs { Canvas } {
+    Canvas.color(cr, 0.06, 0.012, 0.025, 0.42)
+    circle(cr, -5.0, 10.0, 151.0)
+    Canvas.color(cr, 0.045, 0.039, 0.065, 1.0)
+    circle(cr, 0.0, 0.0, 150.0)
+    Canvas.line(cr, 0.8)
+    for i in 0..42 {
+        let radius = 54.0 + 2.3 * i.to_f64()
+        Canvas.color(cr, 0.96, 0.73, 0.86, if i % 7 == 0 { 0.30 } else { 0.105 })
+        Canvas.arc(cr, 0.0, 0.0, radius, 0.0, 6.283185307)
+        Canvas.stroke(cr)
+    }
+    for i in 0..2 {
+        Canvas.rotate(cr, if i == 0 { 0.72 } else { 3.141593 })
+        for j in 0..46 {
+            let angle = j.to_f64() * 0.009
+            Canvas.color(cr, 1.0, 0.80, 0.84, 0.012)
+            Canvas.line(cr, 95.0)
+            Canvas.arc(cr, 0.0, 0.0, 101.0, -angle, angle)
+            Canvas.stroke(cr)
+        }
+    }
+    Canvas.color(cr, 0.98, 0.23, 0.37, 1.0)
+    circle(cr, 0.0, 0.0, 49.0)
+    Canvas.color(cr, 1.0, 0.76, 0.68, 1.0)
+    Canvas.line(cr, 1.5)
+    Canvas.arc(cr, 0.0, 0.0, 43.0, 0.0, 6.283185307)
+    Canvas.stroke(cr)
+    Canvas.save(cr)
+    Canvas.translate(cr, 0.0, -24.0)
+    Canvas.scale(cr, 0.65, 0.65)
+    draw_mark(cr)
+    Canvas.restore(cr)
+    Canvas.color(cr, 0.09, 0.06, 0.10, 1.0)
+    circle(cr, 0.0, 0.0, 5.0)
+}
+
+@c_fn("bf_draw")
+pub fn draw_art(_area: u64, cr: u64, width: i32, height: i32, mode: u64) {
+    provide { Canvas } {
+        Canvas.save(cr)
+        let w = width.to_f64()
+        let h = height.to_f64()
+        if mode == 1 {
+            Canvas.translate(cr, w * 0.5, h * 0.5)
+            let scale = std.num.min(w, h) / 34.0
+            Canvas.scale(cr, scale, scale)
+            Canvas.color(cr, 1.0, 0.275, 0.40, 1.0)
+            draw_mark(cr)
+        } else {
+            Canvas.translate(cr, w * 0.54, h * 0.55)
+            let scale = std.num.min(w / 292.0, h / 225.0)
+            Canvas.scale(cr, scale, scale)
+            draw_record(cr)
+        }
+        Canvas.restore(cr)
+    }
+}
+
+priv fn artwork(parent: u64, width: i32, height: i32, mode: u64) -> u64 needs { Gtk, Canvas } {
+    let area = Canvas.area()
+    Gtk.request(area, width, height)
+    Canvas.draw(area, Canvas.callback().raw(), mode, 0)
+    append(parent, area)
+    area
+}
+
+priv fn image_origin(url: str) -> bool {
+    for prefix in ["https://i.scdn.co/", "https://image-cdn-ak.spotifycdn.com/", "https://image-cdn-fa.spotifycdn.com/", "https://mosaic.scdn.co/"] {
+        if url.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn cache_path(paths: Paths, source: str) -> str needs { Platform } {
+    "${paths.cache}/covers/${digest(source)}.img"
+}
+
+priv fn cache_cover(paths: Paths, source: str) -> bool needs { std.sys.Fs, std.sys.Process, Platform } {
+    let dest = cache_path(paths, source)
+    if std.sys.Fs.exists(dest) ?? false { return true }
+    let temp = "$dest.part"
+    let result = if image_origin(source) {
+        command_output("curl", ["-q", "--silent", "--fail", "--globoff", "--proto", "=https",
+            "--max-time", "9", "--max-filesize", "6291456", "--output", temp.clone(), source.clone()], 10500)
+    } else if source.starts_with("/") && supported_file(source) {
+        // Read only the embedded artwork stream. No network protocols are enabled.
+        command_output("ffmpeg", ["-nostdin", "-loglevel", "error", "-y", "-protocol_whitelist", "file",
+            "-i", source.clone(), "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=480:480:force_original_aspect_ratio=decrease",
+            "-c:v", "mjpeg", "-f", "image2", temp.clone()], 6500)
+    } else { return false }
+    if result.is_none() {
+        let _ = try std.sys.Fs.remove(temp)
+        return false
+    }
+    (try std.sys.Fs.rename(temp, dest)).is_ok()
+}
+
+priv fn art_worker(bus: Bus, paths: Paths) needs { std.sys.Fs, std.sys.Process, Platform } {
+    while !bus.closing.load(.Acquire) {
+        let job = bus.art.recv() catch { std.sync.ChannelClosed { .. } => { break } }
+        if job.kind == "css-download" {
+            let text = download_theme_css(job.path)
+            publish_reply(bus, Reply { kind: job.kind.clone(), key: job.path.clone(), text })
+            continue
+        }
+        if cache_cover(paths, job.path) {
+            publish_reply(bus, Reply { kind: "cover", key: job.path })
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CoverSwatch {
+    weight: u64 = 0
+    red: u64 = 0
+    green: u64 = 0
+    blue: u64 = 0
+}
+
+priv fn cover_accent(path: str) -> str needs { Canvas, Platform, std.Unsafe } {
+    if !path.starts_with("/") { return "" }
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str(path) ?? c""
+        let pixbuf = Canvas.pixbuf(file, 32, 32, 1, 0)
+        if pixbuf == 0 { return "" }
+        defer Platform.unref(pixbuf)
+        let width = Canvas.pixbuf_width(pixbuf)
+        let height = Canvas.pixbuf_height(pixbuf)
+        let stride = Canvas.pixbuf_stride(pixbuf)
+        let channels = Canvas.pixbuf_channels(pixbuf)
+        if width < 1 || width > 32 || height < 1 || height > 32 ||
+            (channels != 3 && channels != 4) || Canvas.pixbuf_bits(pixbuf) != 8 ||
+            stride < width * channels { return "" }
+        let required = ((height - 1).to_u64() * stride.to_u64()) + (width * channels).to_u64()
+        let address = Canvas.pixbuf_pixels(pixbuf)
+        if address == 0 || Canvas.pixbuf_bytes(pixbuf) < required { return "" }
+        let data = std.ffi.Ptr.from_raw<u8>(address)
+        let buckets = Vec.filled(64, CoverSwatch {})
+        for y in 0..height.to_u64() {
+            for x in 0..width.to_u64() {
+                let at = y * stride.to_u64() + x * channels.to_u64()
+                if channels == 4 && data.read_at(at + 3) < 192 { continue }
+                let r = data.read_at(at).to_u64()
+                let g = data.read_at(at + 1).to_u64()
+                let b = data.read_at(at + 2).to_u64()
+                let chroma = std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+                let lightness = (299 * r + 587 * g + 114 * b) / 1000
+                if chroma < 36 || lightness < 38 || lightness > 225 { continue }
+                let i = (r / 64) * 16 + (g / 64) * 4 + (b / 64)
+                let weight = 1 + chroma / 32
+                buckets[i].weight += weight
+                buckets[i].red += weight * r
+                buckets[i].green += weight * g
+                buckets[i].blue += weight * b
+            }
+        }
+        let winner = CoverSwatch {}
+        for bucket in buckets {
+            if bucket.weight > winner.weight { winner = bucket }
+        }
+        if winner.weight == 0 { return "" }
+        let digits = "0123456789abcdef"
+        let hex = "#"
+        for sum in [winner.red, winner.green, winner.blue] {
+            let value = sum / winner.weight
+            let hi = value / 16
+            let lo = value % 16
+            hex.push(digits[hi..hi + 1])
+            hex.push(digits[lo..lo + 1])
+        }
+        hex
+    }
+}
+
+priv fn draw_cover(parent: u64, path: str, size: i32, fallback: str) needs { Gtk, Canvas, Platform } {
+    let frame = col(parent, 0, "cover $fallback")
+    Gtk.request(frame, size, size)
+    Gtk.overflow(frame, 1)
+    Gtk.grow(frame, 0)
+    Gtk.expand(frame, 0)
+    Gtk.valign(frame, 3)
+    Gtk.align(frame, 3)
+    if path.starts_with("/") {
+        provide { std.mem.Arena } {
+            let file = std.ffi.CStr.from_str(path) ?? c""
+            let pixbuf = Canvas.pixbuf(file, size, size, 1, 0)
+            if pixbuf != 0 {
+                let picture = Canvas.picture(pixbuf)
+                Platform.unref(pixbuf)
+                Gtk.fit(picture, 2)
+                Gtk.grow(picture, 1)
+                Gtk.append(frame, picture)
+                return
+            }
+        }
+    }
+    let image = icon(frame, "media-optical", std.num.max(16, size / 2))
+    Gtk.grow(image, 1)
+}

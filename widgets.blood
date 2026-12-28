@@ -1,0 +1,207 @@
+namespace bloodfy
+
+priv fn flag(value: bool) -> i32 { if value { 1 } else { 0 } }
+
+priv fn classes(widget: u64, styles: str) needs { Gtk } {
+    provide { std.mem.Arena } {
+        for style in styles.split(" ") {
+            if !style.is_empty() { Gtk.add_class(widget, std.ffi.CStr.from_str(style) ?? c"base") }
+        }
+    }
+}
+
+priv fn mark(widget: u64, class: std.ffi.CStr, on: bool) needs { Gtk } {
+    if on { Gtk.add_class(widget, class) } else { Gtk.remove_class(widget, class) }
+}
+
+priv fn append(parent: u64, child: u64) needs { Gtk } {
+    if parent != 0 { Gtk.append(parent, child) }
+}
+
+priv fn box(parent: u64, orientation: i32, gap: i32, styles: str) -> u64 needs { Gtk } {
+    let widget = Gtk.box(orientation, gap)
+    classes(widget, styles)
+    append(parent, widget)
+    widget
+}
+
+priv fn row(parent: u64, gap: i32, styles: str) -> u64 needs { Gtk } { box(parent, 0, gap, styles) }
+priv fn col(parent: u64, gap: i32, styles: str) -> u64 needs { Gtk } { box(parent, 1, gap, styles) }
+
+priv fn spacer(parent: u64) needs { Gtk } {
+    let empty = Gtk.box(0, 0)
+    Gtk.expand(empty, 1)
+    Gtk.append(parent, empty)
+}
+
+priv fn clear_box(parent: u64) needs { Gtk } {
+    while true {
+        let child = Gtk.first(parent)
+        if child == 0 { break }
+        Gtk.remove(parent, child)
+    }
+}
+
+priv fn scroll_box(parent: u64, child: u64) -> u64 needs { Gtk } {
+    let widget = Gtk.scroll()
+    Gtk.policy(widget, 2, 1)
+    Gtk.grow(widget, 1)
+    Gtk.scrolled(widget, child)
+    append(parent, widget)
+    widget
+}
+
+priv fn label(parent: u64, value: str, styles: str) -> u64 needs { Gtk } {
+    provide { std.mem.Arena } {
+        let widget = Gtk.label(std.ffi.CStr.from_str(value) ?? c"")
+        Gtk.xalign(widget, 0.0)
+        classes(widget, styles)
+        append(parent, widget)
+        widget
+    }
+}
+
+priv fn line(parent: u64, value: str, styles: str) -> u64 needs { Gtk } {
+    let widget = label(parent, value, styles)
+    Gtk.ellipsize(widget, 3)
+    Gtk.max_chars(widget, 1)
+    Gtk.expand(widget, 1)
+    widget
+}
+
+priv fn paragraph(parent: u64, value: str, styles: str) needs { Gtk } {
+    let widget = label(parent, value, styles)
+    Gtk.wrap(widget, 1)
+    Gtk.wrap_mode(widget, 2)
+    Gtk.max_chars(widget, 68)
+}
+
+priv fn set_label(widget: u64, value: str) needs { Gtk } {
+    if widget == 0 || (Gtk.label_read(widget) ?? "") == value { return }
+    provide { std.mem.Arena } {
+        Gtk.label_text(widget, std.ffi.CStr.from_str(value) ?? c"")
+    }
+}
+
+priv fn write_entry(widget: u64, value: str) needs { Gtk } {
+    provide { std.mem.Arena } {
+        Gtk.write(widget, std.ffi.CStr.from_str(value) ?? c"")
+    }
+}
+
+priv fn input(parent: u64, queue: u64, placeholder: str, value: str, activate: str) -> u64 needs { Gtk } {
+    let widget = Gtk.entry()
+    Gtk.expand(widget, 1)
+    Gtk.max_length(widget, 4096)
+    provide { std.mem.Arena } {
+        Gtk.hint(widget, std.ffi.CStr.from_str(placeholder) ?? c"")
+    }
+    if !value.is_empty() { write_entry(widget, value) }
+    if !activate.is_empty() { listen(widget, queue, c"activate", activate) }
+    append(parent, widget)
+    widget
+}
+
+priv fn icon(parent: u64, name: str, pixels: i32) -> u64 needs { Gtk } {
+    provide { std.mem.Arena } {
+        let img = Gtk.image(std.ffi.CStr.from_str("$name-symbolic") ?? c"audio-x-generic-symbolic")
+        Gtk.pixels(img, pixels)
+        append(parent, img)
+        img
+    }
+}
+
+priv fn tooltip(widget: u64, text: str) needs { Gtk } {
+    provide { std.mem.Arena } {
+        Gtk.tooltip(widget, std.ffi.CStr.from_str(text) ?? c"")
+    }
+}
+
+priv fn button(parent: u64, queue: u64, action: str, styles: str) -> u64 needs { Gtk } {
+    let widget = Gtk.button()
+    classes(widget, styles)
+    Gtk.cursor(widget, c"pointer")
+    listen(widget, queue, c"clicked", action)
+    append(parent, widget)
+    widget
+}
+
+priv fn text_button(parent: u64, queue: u64, name: str, action: str, styles: str) -> u64 needs { Gtk } {
+    let widget = button(parent, queue, action, styles)
+    let text = label(0, name, "")
+    Gtk.xalign(text, 0.5)
+    Gtk.child(widget, text)
+    widget
+}
+
+priv fn icon_button(parent: u64, queue: u64, name: str, text: str, action: str, styles: str) -> u64 needs { Gtk } {
+    let widget = button(parent, queue, action, "icon $styles")
+    Gtk.child(widget, icon(0, name, 17))
+    tooltip(widget, text)
+    Gtk.valign(widget, 3)
+    widget
+}
+
+priv fn set_icon(button: u64, name: str) needs { Gtk } {
+    provide { std.mem.Arena } {
+        Gtk.icon(Gtk.first(button), std.ffi.CStr.from_str("$name-symbolic") ?? c"audio-x-generic-symbolic")
+    }
+}
+
+priv fn action_button(parent: u64, queue: u64, name: str, title: str, action: str, styles: str) -> u64 needs { Gtk } {
+    let widget = button(parent, queue, action, styles)
+    let content = row(0, 9, "")
+    let _ = icon(content, name, 16)
+    let _ = label(content, title, "")
+    Gtk.child(widget, content)
+    widget
+}
+
+priv fn set_slider(widget: u64, value: f64) needs { Gtk } {
+    if Gtk.get_value(widget) == value { return }
+    set_data(widget, c"updating", "yes")
+    Gtk.set_value(widget, value)
+    Gtk.put(widget, c"updating", 0, 0)
+}
+
+priv fn copy_text(value: str) needs { Gtk } {
+    provide { std.mem.Arena } {
+        Gtk.copy(Gtk.clipboard(Gtk.display()), std.ffi.CStr.from_str(value) ?? c"")
+    }
+}
+
+priv fn context_button(parent: u64, caption: str) -> u64 needs { Gtk } {
+    let menu = Gtk.menu_button()
+    Gtk.menu_icon(menu, c"view-more-symbolic")
+    Gtk.add_class(menu, c"context-button")
+    Gtk.valign(menu, 3)
+    tooltip(menu, caption)
+    let popover = Gtk.popover()
+    Gtk.add_class(popover, c"track-actions")
+    Gtk.menu_popover(menu, popover)
+    Gtk.append(parent, menu)
+    popover
+}
+
+priv fn context_action(parent: u64, popover: u64, queue: u64, symbol: str, caption: str, action: str, danger: bool) needs { Gtk } {
+    let item = Gtk.button()
+    classes(item, if danger { "context-action danger" } else { "context-action" })
+    let content = row(0, 10, "")
+    let _ = icon(content, symbol, 16)
+    let _ = line(content, caption, "")
+    Gtk.child(item, content)
+    set_data(item, c"action", action)
+    set_data(item, c"popover", "$popover")
+    let _ = Gtk.connect(item, c"clicked", Gtk.context_fn().raw(), queue, 0, 0)
+    Gtk.append(parent, item)
+}
+
+@c_fn("bf_context_action")
+priv fn context_action_callback(item: u64, queue: u64) {
+    provide { Gtk } {
+        let action = Gtk.data(item, c"action") ?? ""
+        let popover = std.num.parse_u64(Gtk.data(item, c"popover") ?? "") ?? 0
+        if popover != 0 { Gtk.popdown(popover) }
+        send_event(queue, action)
+    }
+}

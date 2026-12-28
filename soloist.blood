@@ -1,0 +1,175 @@
+namespace bloodfy
+
+priv fn solo_binary(paths: Paths) -> str { "${paths.data}/soloist/soloist" }
+priv fn solo_data(paths: Paths) -> str { "${paths.data}/soloist/device" }
+
+priv fn solo_version(paths: Paths) -> str needs { std.sys.Process } {
+    (command_output(solo_binary(paths), ["--version"], 4000) ?? "").trim()
+}
+
+// Only install Spotify's own Linux build, under the user's application data.
+priv fn install_soloist(paths: Paths) -> str needs { std.sys.Fs, std.sys.Process } {
+    let root = "${paths.data}/soloist"
+    let staging = "$root/download-${clock_ms()}"
+    if (try std.sys.Fs.make_dir_all(staging)).is_err() { return "Falha ao criar a pasta do Soloist." }
+    defer { let _ = try std.sys.Fs.remove_tree(staging) }
+    let archive = "$staging/soloist.tar.gz"
+    let download = command_output("curl", [
+        "-q", "--silent", "--fail", "--proto", "=https", "--max-time", "80",
+        "--max-filesize", "83886080", "--output", archive.clone(),
+        "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz",
+    ], 82000)
+    if download.is_none() { return "Falha ao baixar o Soloist. Confira a conexão e o curl." }
+    if command_output("tar", [
+        "-xzf", archive, "-C", staging.clone(), "--no-same-owner", "--no-same-permissions",
+        "soloist", "THIRD_PARTY_LICENSES.txt",
+    ], 20000).is_none() { return "Falha ao extrair o Soloist." }
+    let file = "$staging/soloist"
+    let meta = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => { return "O executável está ausente." } }
+    if meta.kind != .File || meta.len > 167772160 { return "O arquivo do Soloist é inválido." }
+    let version = command_output(file, ["--version"], 4000) ?? ""
+    if !version.starts_with("soloist ") { return "O Soloist baixado não pôde ser executado." }
+    if (try std.sys.Fs.rename("$staging/THIRD_PARTY_LICENSES.txt", "$root/THIRD_PARTY_LICENSES.txt")).is_err() {
+        return "Não foi possível salvar as licenças do Soloist."
+    }
+    if (try std.sys.Fs.rename(file, solo_binary(paths))).is_err() { return "Falha ao instalar o Soloist." }
+    ""
+}
+
+priv fn valid_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 4096 { return false }
+    for ch in key.chars() { if ch < 33 || ch > 126 { return false } }
+    true
+}
+
+priv fn setup_soloist(paths: Paths, key: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !valid_key(key) { return "Cole a chave do Spotify Soloist sem espaços." }
+    if solo_version(paths).is_empty() {
+        let error = install_soloist(paths)
+        if !error.is_empty() { return error }
+    }
+    let dir = solo_data(paths)
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return "Falha ao criar a pasta do dispositivo." }
+    let args: Vec<str> = ["setup-api-key", "--data-dir", dir]
+    if command_input(solo_binary(paths), args, "$key\n", 6000).is_none() {
+        return "O Soloist não conseguiu salvar a chave. Confira a versão e tente de novo."
+    }
+    ""
+}
+
+priv fn start_soloist(paths: Paths, volume: u64, normalize: bool) -> u64 needs { Platform } {
+    let argv: Vec<str> = [
+        solo_binary(paths), "--device-name", "Bloodfy", "--integrator-name", "Bloodfy",
+        "--data-dir", solo_data(paths), "--cache-dir", "${paths.cache}/soloist",
+        "--cache-size", "512", "--ws", "127.0.0.1:0",
+        "--initial-volume", "${std.num.min(100, volume)}",
+        "--volume-normalization", if normalize { "normal" } else { "off" },
+    ]
+    provide { std.mem.Arena } {
+        let args: Vec<u64> = []
+        for arg in argv {
+            let c_arg = std.ffi.CStr.from_str(arg) ?? c""
+            args.push(c_arg.as_ptr())
+        }
+        args.push(0)
+        // G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE.
+        Platform.process(args.view_of(), 40, 0)
+    }
+}
+
+priv fn stop_soloist(child: u64) needs { Platform } {
+    if child == 0 { return }
+    Platform.signal(child, 15)
+    let _ = Platform.wait(child, 0, 0)
+    Platform.unref(child)
+}
+
+priv fn solo_args(op: str, value: str) -> Vec<str> {
+    let number = std.num.parse_u64(value) ?? std.u64.MAX
+    match op {
+        "status" | "pause" | "next" | "activate" | "deactivate" => [op.clone()],
+        "previous" => ["prev"],
+        "play" if value.is_empty() => ["play"],
+        "play" if !spotify_uri(value).is_empty() => ["play", spotify_uri(value)],
+        "enqueue" if item_kind(value) == "track" => ["add-to-queue", spotify_uri(value)],
+        "now" => ["now", "--json"],
+        "queue" => ["queue", "50", "--json"],
+        "seek" if number < 31536000000 => ["seek", value.clone()],
+        "volume" if number <= 100 => ["volume", value.clone()],
+        "shuffle" if value == "on" || value == "off" => ["shuffle", value.clone()],
+        "repeat" if value == "off" || value == "context" || value == "track" => ["repeat", value.clone()],
+        _ => [],
+    }
+}
+
+priv fn solo_command(paths: Paths, op: str, value: str) -> Option<str> needs { std.sys.Process } {
+    let args = solo_args(op, value)
+    if args.is_empty() { return .None }
+    let _ = try args.insert(0, "ctl")
+    args.push("--data-dir")
+    args.push(solo_data(paths))
+    command_output(solo_binary(paths), args, 3500)
+}
+
+priv fn solo_name(entity: std.json.Cursor) -> str {
+    string_at(field(field(entity, "decorations"), "identity"), "name")
+}
+
+priv fn solo_item(entity: std.json.Cursor) -> Track {
+    let decorations = field(entity, "decorations")
+    let parent = field(field(decorations, "parent"), "entity")
+    let creators = field(decorations, "creators")
+    let names: Vec<str> = []
+    let artist_uri = ""
+    while true {
+        let .Some(creator) = creators.next_elem() ?? .None else { break }
+        let name = solo_name(creator)
+        if artist_uri.is_empty() { artist_uri = string_at(creator, "uri") }
+        if !name.is_empty() { names.push(name) }
+    }
+    let uri = string_at(entity, "uri")
+    Track {
+        uri: uri.clone(), title: solo_name(entity),
+        kind: entity.str_or("entity_type", "track") ?? "track",
+        artist: std.text.join(names, ", "), artist_uri,
+        album: solo_name(parent), album_uri: string_at(parent, "uri"),
+        cover: image_url(field(field(decorations, "visual_identity"), "cover")),
+        duration: field(decorations, "playback").u64_or("duration_ms", 0) ?? 0,
+        unavailable: spotify_uri(uri).is_empty(),
+    }
+}
+
+priv fn solo_playback(text: str, now_ms: u64) -> Playback {
+    let root = std.json.Cursor.new(text)
+    let position = field(root, "position")
+    let options = field(root, "options")
+    let current = solo_item(field(root, "item"))
+    let playing = string_at(root, "status") == "playing"
+    let ms = std.num.min(position.u64_or("position_ms", 0) ?? 0, 31536000000)
+    let timestamp = position.u64_or("timestamp_ms", 0) ?? 0
+    if playing && timestamp > 0 && now_ms > timestamp && now_ms - timestamp < 86400000 {
+        let speed = std.num.clamp(position.f64_or("speed", 1.0) ?? 1.0, 0.0, 5.0)
+        ms += ((now_ms - timestamp).to_f64() * speed).to_u64()
+    }
+    if current.duration > 0 { ms = std.num.min(ms, current.duration) }
+    Playback {
+        track: current, position: ms, playing, name: "Bloodfy", device: "soloist",
+        active: root.bool_or("is_active", false) ?? false,
+        volume: root.u64_or("volume", 0) ?? 0,
+        repeat: options.str_or("repeat", "off") ?? "off",
+        shuffle: options.bool_or("shuffle", false) ?? false,
+        quality: string_at(field(root, "audio_quality"), "tier"),
+    }
+}
+
+priv fn solo_queue(text: str) -> Vec<Track> {
+    let root = std.json.Cursor.new(text)
+    let rows = field(root, "upcoming")
+    let items: Vec<Track> = []
+    while true {
+        let .Some(row) = rows.next_elem() ?? .None else { break }
+        let track = solo_item(field(row, "item"))
+        if !track.uri.is_empty() { items.push(track) }
+    }
+    items
+}

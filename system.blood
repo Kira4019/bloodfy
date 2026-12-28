@@ -1,0 +1,70 @@
+namespace bloodfy
+
+shareable extern service Platform {
+    fn wake_ui(context: u64) = "g_main_context_wakeup"
+    fn sleep(microseconds: u64) = "g_usleep"
+    fn time() -> i64 = "g_get_real_time"
+    fn mask(mode: u32) -> u32 = "umask"
+    fn locale(category: i32, locale: std.ffi.CStr) -> u64 = "setlocale"
+    fn absolute(file: std.ffi.CStr, base: u64) -> Option<std.ffi.CStr> = "g_canonicalize_filename"
+    fn free(ptr: u64) = "g_free"
+    fn sha256(data: [u8], @ptr mut out: [u8]) -> u64 = "SHA256"
+    fn open_file(path: std.ffi.CStr, flags: i32, mode: i32) -> i32 = "g_open"
+    fn lock(fd: i32, operation: i32) -> i32 = "flock"
+    fn close(fd: i32) -> i32 = "close"
+    fn process(@ptr args: [u64], flags: u32, err: u64) -> u64 = "g_subprocess_newv"
+    fn signal(child: u64, signum: i32) = "g_subprocess_send_signal"
+    fn wait(child: u64, cancel: u64, err: u64) -> i32 = "g_subprocess_wait"
+    fn unref(handle: u64) = "g_object_unref"
+}
+
+priv fn clock_ms() -> u64 { std.perf.now_ns() / 1000000 }
+
+priv fn digest(text: str) -> str needs { Platform } {
+    let hash: [u8; 32] = [0; 32]
+    let _ = Platform.sha256(text, mut hash)
+    std.enc.base64_str(hash, .UrlNoPad)
+}
+
+priv fn single_instance(paths: Paths) -> i32 needs { Platform } {
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str("${paths.runtime}/instance.lock") ?? c""
+        // O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600.
+        let fd = Platform.open_file(file, 655426, 384)
+        if fd < 0 { return -1 }
+        if Platform.lock(fd, 6) != 0 {
+            let _ = Platform.close(fd)
+            return -1
+        }
+        fd
+    }
+}
+
+priv fn command_output(program: str, args: Vec<str>, timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.timeout_ns = timeout_ms * 1000000
+    let result = std.sys.Process.run(command) catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => { return .None },
+    }
+    .Some(result.stdout)
+}
+
+// Keys, tokens and authorization codes are sent to the child over a private pipe.
+priv fn command_input(program: str, args: Vec<str>, input: str, timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.timeout_ns = timeout_ms * 1000000
+    let child = std.sys.spawn_stdin(command) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    if (try child.write_all(input)).is_err() {
+        std.sys.PipeChild.abort(move child)
+        return .None
+    }
+    let result = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    if result.status is .Code(0) { return .Some(result.stdout) }
+    .None
+}

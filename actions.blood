@@ -1,0 +1,220 @@
+namespace bloodfy
+
+priv fn open_argument(mut app: App, bus: Bus, arg: str) needs { std.sys.Fs, Audio } {
+    if !spotify_uri(arg).is_empty() {
+        if app.solo_status == "starting" { app.waiting_link = arg.clone() }
+        else { do_search(mut app, bus, arg) }
+        return
+    }
+    let meta = std.sys.Fs.stat(arg) catch {
+        std.sys.IoError { .. } => {
+            notify(mut app, "Não foi possível localizar o arquivo ou a pasta.")
+            return
+        },
+    }
+    if meta.kind == .Dir {
+        scan(mut app, bus, arg, true)
+    } else if meta.kind == .File && supported_file(arg) {
+        if app.start_file.is_empty() { app.start_file = arg.clone() }
+        scan(mut app, bus, arg, false)
+    } else {
+        notify(mut app, "Escolha um arquivo de áudio compatível ou uma pasta.")
+    }
+}
+
+priv fn initialize(mut app: App, bus: Bus, args: Vec<str>) needs { Audio, std.sys.Fs } {
+    let prefs = app.session.preferences.clone()
+    if is_file(app.session.queue.current) {
+        app.player.track = app.session.queue.current.clone()
+        app.player.position = app.session.queue.position
+    }
+    if is_id(prefs.client_id, 32) {
+        app.logging_in = true
+        let _ = bus.api.send(Job { kind: "restore", key: prefs.client_id.clone() })
+    }
+    if prefs.soloist { launch_solo(mut app, bus, "") }
+    reload_rows(mut app, bus)
+    for arg in args {
+        if arg == "gui" || arg == "--silent-test" || arg == "--safe-theme" { continue }
+        open_argument(mut app, bus, arg)
+    }
+}
+
+priv fn mini_mode(mut app: App) needs { Gtk } {
+    app.mini = !app.mini
+    let window = app.ui.window
+    if app.mini {
+        Gtk.unfullscreen(window)
+        Gtk.unmaximize(window)
+        Gtk.size(window, 650, 110)
+    } else {
+        Gtk.size(window, 1220, 790)
+    }
+    refresh_all(mut app)
+}
+
+priv fn window_action(mut app: App, bus: Bus, op: str) needs { Gtk } {
+    let ui = app.ui
+    match op {
+        "drawer" => {
+            if app.drawer && app.lyric_panel { app.drawer = false }
+            app.lyric_panel = false
+            app.lyric_scroll = 0
+            if app.mini { mini_mode(mut app) }
+            app.drawer = !app.drawer
+            if app.drawer { queue_request(mut app, bus) }
+            refresh_all(mut app)
+        },
+        "mini" => { mini_mode(mut app) },
+        "fullscreen" => {
+            if Gtk.is_fullscreen(ui.window) == 0 { Gtk.fullscreen(ui.window) }
+            else { Gtk.unfullscreen(ui.window) }
+        },
+        "escape" => {
+            if app.mini { mini_mode(mut app) }
+            else if Gtk.is_fullscreen(ui.window) != 0 { Gtk.unfullscreen(ui.window) }
+            else if app.drawer {
+                app.drawer = false
+                refresh_all(mut app)
+            } else if !app.toast.is_empty() { app.toast = "" }
+            else { Gtk.set_focus(ui.window, 0) }
+        },
+        "quit" => { app.exit = true },
+        "dismiss" => { app.toast = "" },
+        "focus-search" => {
+            if app.mini { mini_mode(mut app) }
+            Gtk.show(ui.search, 1)
+            let _ = Gtk.focus(ui.search)
+            Gtk.select(ui.search, 0, -1)
+        },
+        "pick-folder" | "pick-files" => { choose_media(ui.window, ui.queue, op == "pick-folder") },
+        _ => {},
+    }
+}
+
+priv fn dispatch(mut app: App, bus: Bus, action: str) needs { Gtk, Audio, Platform, std.Unsafe, std.sys.Fs } {
+    let parts = std.text.split_once(action, ":") ?? std.text.Pair { before: action.clone(), after: "" }
+    let op = parts.before.clone()
+    let value = parts.after.clone()
+    if op.starts_with("css-") {
+        theme_manager_action(mut app, bus, op, value)
+        return
+    }
+    if op.starts_with("appearance-") {
+        appearance_action(mut app, op, value)
+        return
+    }
+    let index = std.num.parse_u64(value) ?? std.u64.MAX
+    match op {
+        "lyric-seek" | "lyric-follow" | "lyric-earlier" | "lyric-later" | "lyric-reset" => {
+            lyric_action(mut app, bus, op, index)
+        },
+        "raise" => { Gtk.present(app.ui.window) },
+        "external" => {
+            Gtk.present(app.ui.window)
+            open_argument(mut app, bus, value)
+        },
+        "stop" | "position" | "absolute-volume" | "relative-seek" => { media_control(mut app, bus, op, value) },
+        "lyric-panel" => {
+            if app.route.page == "lyrics" {
+                app.lyric_panel = false
+                navigate_history(mut app, bus, false)
+            } else {
+                app.lyric_panel = !app.drawer || !app.lyric_panel
+                if app.lyric_panel { app.drawer = true } else { app.drawer = false }
+            }
+            refresh_all(mut app)
+        },
+        "page" => {
+            if value == "lyrics" && app.lyric_panel {
+                app.drawer = false
+                app.lyric_panel = false
+            }
+            if app.mini { mini_mode(mut app) }
+            if app.tiny { app.drawer = false }
+            to_page(mut app, bus, value)
+        },
+        "back" | "forward" => { navigate_history(mut app, bus, op == "forward") },
+        "folder" | "file" => { scan(mut app, bus, value, op == "folder") },
+        "rescan" => {
+            let folders = app.library.folders.clone()
+            for folder in folders { scan(mut app, bus, folder, true) }
+        },
+        "search" => {
+            let query = Gtk.text(app.ui.search) ?? ""
+            Gtk.set_focus(app.ui.window, 0)
+            if app.tiny { app.drawer = false }
+            do_search(mut app, bus, query)
+        },
+        "category" => {
+            let query = app.route.value.clone()
+            navigate(mut app, bus, Route { page: "search", value: query, category: value })
+        },
+        "sort" => {
+            app.sort = match app.sort { "" => "title", "title" => "artist", "artist" => "album", _ => "" }
+            if app.sort.is_empty() { reload_rows(mut app, bus) } else { sort_rows(mut app) }
+            app.redraw = true
+        },
+        "more" if !app.loading => {
+            if app.page_size < app.rows.len() { app.page_size += 50 }
+            else if !app.next.is_empty() {
+                let path = app.next.clone()
+                queue_catalog(mut app, bus, "more", path)
+            }
+            app.redraw = true
+        },
+        "drawer" | "mini" | "fullscreen" | "escape" | "quit" | "dismiss" | "focus-search" | "pick-folder" | "pick-files" => {
+            window_action(mut app, bus, op)
+        },
+        "play-all" | "play" | "pause" | "toggle" | "previous" | "next" | "seek" | "shuffle" | "repeat" |
+        "volume" | "mute" | "louder" | "quieter" | "current-album" | "current-artist" => {
+            transport(mut app, bus, op, value)
+        },
+        "theme" | "accent" | "eq" | "gain" | "normalize" | "timer" => { setting_action(mut app, op, value, index) },
+        "clear-queue" | "jump" | "queue-up" | "queue-down" | "queue-remove" | "remote-row" => {
+            queue_action(mut app, bus, op, index)
+        },
+        "open" | "album" | "like" | "enqueue" | "first" | "add" | "copy" => { row_action(mut app, bus, op, index) },
+        "login" | "cancel-login" | "logout" | "dashboard" | "solo-dashboard" | "copy-redirect" | "device" | "refresh-devices" |
+        "solo-start" | "solo-stop" | "solo-setup" | "solo-install" | "solo-activate" => { account_action(mut app, bus, op, index) },
+        _ => { list_action(mut app, bus, op, index) },
+    }
+}
+
+priv fn tick(mut app: App, bus: Bus, connection: u64) needs { Gtk, Canvas, Audio, DBus, Platform, std.sys.Fs, std.Unsafe } {
+    let now = clock_ms()
+    apply_sliders(mut app, bus, now)
+    if app.sidebar_scroll != 0 && app.sidebar_box != 0 && app.sidebar_list != 0 {
+        let upper = Gtk.upper(app.sidebar_box)
+        let page = Gtk.page_size(app.sidebar_box)
+        let position = Gtk.offset(app.sidebar_box)
+        let total = app.library.lists.len() + app.playlists.len()
+        if position + page + 72.0 >= upper && app.sidebar_size < total {
+            app.sidebar_size = std.num.min(total, app.sidebar_size + 16)
+            let offset = position
+            draw_sidebar(mut app, bus)
+            Gtk.adjustment(app.sidebar_box, offset)
+        }
+    }
+    if now < app.last_audio + 155 { return }
+    watch_theme(mut app, now)
+    app.last_audio = now
+    tick_audio(mut app, bus)
+    poll_streaming(mut app, bus, now)
+    if app.sleep_at > 0 && now >= app.sleep_at {
+        app.sleep_at = 0
+        if app.player.playing { pause_or_resume(mut app, bus, false) }
+        notify(mut app, "Temporizador concluído.")
+        desktop_notice(connection, "Temporizador concluído.")
+        if app.route.page == "timer" { app.redraw = true }
+    }
+    sync_lyrics(mut app, bus)
+    if app.cover_changed > 0 && now >= app.cover_changed + 350 {
+        app.cover_changed = 0
+        app.redraw_deck = true
+        app.redraw_queue = true
+        if !app.rows.is_empty() || app.route.page == "now" { app.redraw = true }
+    }
+    if now >= app.last_save + 850 && app.scanning == 0 { save_pending(mut app, bus) }
+    update_time(app)
+}

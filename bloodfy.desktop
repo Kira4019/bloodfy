@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bloodfy
+GenericName=Player de música
+Exec=bloodfy %u
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/x-wav;audio/mp4;x-scheme-handler/spotify;
+StartupNotify=true

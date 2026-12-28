@@ -1,0 +1,134 @@
+namespace bloodfy
+
+extern service Audio {
+    fn create() -> u64 = "mpv_create"
+    fn init(handle: u64) -> i32 = "mpv_initialize"
+    fn terminate(handle: u64) = "mpv_terminate_destroy"
+    fn option(handle: u64, name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "mpv_set_option_string"
+    fn set(handle: u64, name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "mpv_set_property_string"
+    fn get(handle: u64, name: std.ffi.CStr) -> Option<std.ffi.CStr> = "mpv_get_property_string"
+    fn free(data: u64) = "mpv_free"
+    fn command(handle: u64, @ptr args: [u64]) -> i32 = "mpv_command"
+    fn event(handle: u64, wait: f64) -> u64 = "mpv_wait_event"
+}
+
+@repr(C)
+@derive(Copy)
+priv struct MpvEvent {
+    id: i32
+    error: i32
+    userdata: u64
+    data: u64
+}
+
+@derive(Copy, Eq)
+priv enum AudioEvent { Empty, Other, Loaded, End, Failed }
+
+// libmpv owns the event and its data until the next mpv_wait_event call.
+priv fn audio_event(handle: u64) -> AudioEvent needs { Audio, std.Unsafe } {
+    if handle == 0 { return .Empty }
+    let address = Audio.event(handle, 0.0)
+    if address == 0 { return .Empty }
+    let event = std.ffi.Ptr.from_raw<MpvEvent>(address).read()
+    if event.id == 0 { return .Empty }
+    if event.id == 8 { return .Loaded }
+    if event.id == 7 && event.data != 0 {
+        let reason = std.ffi.Ptr.from_raw<i32>(event.data).read()
+        if reason == 0 { return .End }
+        if reason == 4 { return .Failed }
+    }
+    .Other
+}
+
+priv fn audio_open(silent: bool) -> u64 needs { Audio } {
+    let h = Audio.create()
+    if h == 0 { return 0 }
+    let _ = Audio.option(h, c"config", c"no")
+    let _ = Audio.option(h, c"load-scripts", c"no")
+    let _ = Audio.option(h, c"ytdl", c"no")
+    let _ = Audio.option(h, c"vid", c"no")
+    let _ = Audio.option(h, c"audio-display", c"no")
+    let _ = Audio.option(h, c"input-default-bindings", c"no")
+    let _ = Audio.option(h, c"sub-auto", c"no")
+    let _ = Audio.option(h, c"audio-file-auto", c"no")
+    let _ = Audio.option(h, c"idle", c"yes")
+    if silent { let _ = Audio.option(h, c"ao", c"null") }
+    if Audio.init(h) < 0 {
+        Audio.terminate(h)
+        return 0
+    }
+    h
+}
+
+priv fn audio_set(h: u64, key: std.ffi.CStr, value: str) -> bool needs { Audio } {
+    if h == 0 { return false }
+    provide { std.mem.Arena } {
+        let v = std.ffi.CStr.from_str(value) ?? c""
+        Audio.set(h, key, v) >= 0
+    }
+}
+
+priv fn audio_get(h: u64, key: std.ffi.CStr) -> str needs { Audio } {
+    if h == 0 { return "" }
+    let .Some(value) = Audio.get(h, key) else { return "" }
+    defer Audio.free(value.as_ptr())
+    value.to_str() ?? ""
+}
+
+priv fn ms_from_seconds(value: str) -> u64 {
+    let seconds = std.num.parse_f64(value) ?? 0.0
+    if seconds > 0.0 && seconds < 31536000.0 { (seconds * 1000.0).to_u64() } else { 0 }
+}
+
+priv fn seconds_from_ms(ms: u64) -> str {
+    "${ms / 1000}.${ms / 100 % 10}${ms / 10 % 10}${ms % 10}"
+}
+
+priv fn audio_play(h: u64, path: str, position: u64, paused: bool) -> bool needs { Audio } {
+    if h == 0 || !path.starts_with("/") || !supported_file(path) { return false }
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str(path) ?? c""
+        let start = std.ffi.CStr.from_str("start=${seconds_from_ms(position)}") ?? c"start=0"
+        let args: Vec<u64> = [
+            c"loadfile".as_ptr(), file.as_ptr(), c"replace".as_ptr(),
+            c"-1".as_ptr(), start.as_ptr(), 0,
+        ]
+        let _ = audio_set(h, c"pause", if paused { "yes" } else { "no" })
+        Audio.command(h, args.view_of()) >= 0
+    }
+}
+
+priv fn audio_stop(h: u64) needs { Audio } {
+    if h == 0 { return }
+    let args: Vec<u64> = [c"stop".as_ptr(), 0]
+    let _ = Audio.command(h, args.view_of())
+}
+
+priv fn audio_seek(h: u64, position: u64) -> bool needs { Audio } {
+    if h == 0 { return false }
+    provide { std.mem.Arena } {
+        let value = std.ffi.CStr.from_str(seconds_from_ms(position)) ?? c"0"
+        let args: Vec<u64> = [c"seek".as_ptr(), value.as_ptr(), c"absolute+exact".as_ptr(), 0]
+        Audio.command(h, args.view_of()) >= 0
+    }
+}
+
+priv fn equalizer_filter(prefs: Preferences) -> str {
+    let frequencies: Vec<u64> = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    let filters: Vec<str> = []
+    for band in 0..std.num.min(prefs.equalizer.len(), frequencies.len()) {
+        let gain = std.num.clamp(prefs.equalizer[band], -12, 12)
+        if gain != 0 {
+            filters.push("equalizer=f=${frequencies[band]}:t=o:w=1:g=$gain")
+        }
+    }
+    if prefs.normalize { filters.push("dynaudnorm=f=150:g=7") }
+    if filters.is_empty() { return "" }
+    let chain = std.text.join(filters, ",")
+    "lavfi=[$chain]"
+}
+
+priv fn audio_volume(handle: u64, prefs: Preferences) needs { Audio } {
+    let _ = audio_set(handle, c"volume", "${prefs.volume}")
+    let _ = audio_set(handle, c"mute", if prefs.muted { "yes" } else { "no" })
+}

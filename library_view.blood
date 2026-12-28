@@ -1,0 +1,319 @@
+namespace bloodfy
+
+priv fn nav_with_cover(mut app: App, bus: Bus, parent: u64, name: str, title: str, cover: str, action: str, selected: bool) needs { Gtk, Canvas, Platform } {
+    let item = button(parent, app.ui.queue, action, if cover.is_empty() { "nav" } else { "nav nav-cover" })
+    let content = row(0, 8, "")
+    if cover.is_empty() {
+        let _ = icon(content, name, 16)
+    } else {
+        let artwork = col(content, 0, "nav-artwork")
+        draw_cover(artwork, art_path(mut app, bus, Track { cover: cover.clone() }, false), 26, "plum")
+    }
+    let _ = line(content, title, "")
+    Gtk.child(item, content)
+    mark(item, c"active", selected)
+    tooltip(item, title)
+}
+
+priv fn nav(parent: u64, ui: Ui, name: str, title: str, action: str, selected: bool) needs { Gtk } {
+    let item = button(parent, ui.queue, action, "nav")
+    let content = row(0, 8, "")
+    let _ = icon(content, name, 16)
+    let _ = line(content, title, "")
+    Gtk.child(item, content)
+    mark(item, c"active", selected)
+    tooltip(item, title)
+}
+
+priv fn links(mut app: App, bus: Bus, parent: u64) needs { Gtk, Canvas, Platform } {
+    let ui = app.ui
+    let current = app.route.page.clone()
+    nav(parent, ui, "go-home", "Início", "page:home", current == "home")
+    nav(parent, ui, "edit-find", "Buscar", "focus-search", current == "search")
+    nav(parent, ui, "document-open-recent", "Histórico", "page:history", current == "history")
+    let _ = label(parent, "Biblioteca", "section")
+    nav(parent, ui, "folder-music", "Arquivos locais", "page:local", current == "local")
+    nav(parent, ui, "starred", "Favoritas locais", "page:saved", current == "saved")
+    if app.online {
+        nav(parent, ui, "starred", "Músicas curtidas", "page:liked", current == "liked")
+        nav(parent, ui, "media-optical", "Álbuns", "page:albums", current == "albums")
+        nav(parent, ui, "avatar-default", "Artistas", "page:artists", current == "artists")
+        nav(parent, ui, "audio-input-microphone", "Podcasts", "page:shows", current == "shows")
+        nav(parent, ui, "view-list", "Playlists do Spotify", "page:playlists", current == "playlists")
+    }
+    let line_header = row(parent, 0, "")
+    let _ = label(line_header, "Playlists", "section")
+    spacer(line_header)
+    let _ = icon_button(line_header, ui.queue, "list-add", "Nova playlist  Ctrl+N", "page:new-list", "tight")
+    if app.library.lists.is_empty() && app.playlists.is_empty() {
+        nav(parent, ui, "list-add", "Criar playlist", "page:new-list", current == "new-list")
+    }
+    let visible_local = std.num.min(app.library.lists.len(), app.sidebar_size)
+    for i in 0..visible_local {
+        nav(parent, ui, "audio-x-generic", app.library.lists[i].name, "list:$i", current == "list" && app.route.list == i)
+    }
+    let visible_remote = std.num.min(app.playlists.len(), app.sidebar_size - visible_local)
+    for i in 0..visible_remote {
+        nav_with_cover(mut app, bus, parent, "media-playlist-consecutive", app.playlists[i].title, app.playlists[i].cover, "online-list:$i",
+            current == "detail" && app.route.value == app.playlists[i].uri)
+    }
+    if visible_local + visible_remote < app.library.lists.len() + app.playlists.len() {
+        let _ = label(parent, "Role para carregar mais playlists", "detail sidebar-more")
+    }
+}
+
+priv fn draw_sidebar(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
+    let side = app.ui.sidebar
+    clear_box(side)
+    let scroll = Gtk.scroll()
+    Gtk.policy(scroll, 2, 1)
+    Gtk.grow(scroll, 1)
+    let contents = col(0, 3, "")
+    Gtk.scrolled(scroll, contents)
+    append(side, scroll)
+    app.sidebar_scroll = scroll
+    app.sidebar_box = Gtk.scroll_pos(scroll)
+    app.sidebar_list = contents
+    let total = app.library.lists.len() + app.playlists.len()
+    app.sidebar_size = std.num.min(total, std.num.max(20, app.sidebar_size))
+    links(mut app, bus, contents)
+    let footer = col(side, 3, "nav-footer")
+    nav(footer, app.ui, "audio-headphones", "Dispositivos", "page:devices", app.route.page == "devices")
+    nav(footer, app.ui, "preferences-system", "Preferências", "page:settings", app.route.page == "settings")
+}
+
+priv fn tile(parent: u64, ui: Ui, name: str, text: str, description: str, action: str, color: str) needs { Gtk } {
+    let item = button(parent, ui.queue, action, "tile")
+    Gtk.expand(item, 1)
+    let content = row(0, 12, "")
+    let symbol = icon(content, name, 20)
+    classes(symbol, "tile-icon $color")
+    let labels = col(content, 3, "")
+    Gtk.valign(labels, 3)
+    let _ = line(labels, text, "title")
+    let _ = line(labels, description, "secondary")
+    Gtk.child(item, content)
+    tooltip(item, text)
+}
+
+priv fn playback_summary(item: Track) -> str {
+    if item.artist.is_empty() { return item.album.clone() }
+    if item.album.is_empty() || item.album == item.artist { return item.artist.clone() }
+    "${item.artist} · ${item.album}"
+}
+
+priv fn draw_home(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
+    let ui = app.ui
+    let page = ui.page
+    let header = row(page, 8, "page-heading")
+    let _ = line(header, "Início", "heading")
+    let _ = action_button(header, ui.queue, "list-add", "Nova playlist", "page:new-list", "soft small")
+    let featured = row(page, 0, "spotlight")
+    let item = app.player.track.clone()
+    let active = !item.uri.is_empty()
+    let condensed = app.tiny || app.drawer
+    if active {
+        let art = col(featured, 0, "spotlight-art")
+        let path = art_path(mut app, bus, item, true)
+        draw_cover(art, path, if condensed { 108 } else if app.narrow { 156 } else { 192 }, "plum")
+    }
+    let copy = col(featured, 9, "spotlight-copy")
+    Gtk.expand(copy, 1)
+    Gtk.valign(copy, 3)
+    if active {
+        let status = if app.player.playing { "Em reprodução" } else { "Faixa atual" }
+        let _ = line(copy, status, "spotlight-meta")
+        let title = line(copy, title_of(item), "spotlight-title")
+        tooltip(title, title_of(item))
+        let metadata = playback_summary(item)
+        if !metadata.is_empty() { let _ = line(copy, metadata, "secondary") }
+        let controls = row(copy, 7, "")
+        let _ = text_button(controls, ui.queue, "Abrir faixa", "page:now", "soft")
+    } else {
+        let title = if app.library.files.is_empty() { "Adicione sua música" } else { "Sua biblioteca local" }
+        let _ = line(copy, title, "spotlight-title")
+        let actions = row(copy, 7, "")
+        if app.library.files.is_empty() {
+            let _ = action_button(actions, ui.queue, "folder-open", "Adicionar pasta", "pick-folder", "primary")
+            let _ = icon_button(actions, ui.queue, "document-open", "Abrir arquivos", "pick-files", "soft")
+        } else {
+            let _ = action_button(actions, ui.queue, "folder-music", "Abrir biblioteca", "page:local", "primary")
+        }
+    }
+    if !active && !condensed {
+        let _ = artwork(featured, if app.narrow { 174 } else { 234 }, 180, 2)
+    }
+
+    let shortcuts = row(page, 8, "library-shortcuts")
+    Gtk.homogeneous(shortcuts, 1)
+    tile(shortcuts, ui, "folder-music", "Arquivos locais", "${app.library.files.len()} faixas", "page:local", "plum")
+    tile(shortcuts, ui, "starred", "Favoritas locais", "${app.library.liked.len()} salvas", "page:saved", "ruby")
+    if !condensed {
+        tile(shortcuts, ui, "audio-headphones", "Dispositivos", "Saída de áudio e Connect", "page:devices", "blue")
+    }
+    let account = row(page, 8, "library-toolbar")
+    let _ = line(account, "Spotify", "subhead")
+    if app.online {
+        let _ = text_button(account, ui.queue, "Curtidas", "page:liked", "soft small")
+        let _ = text_button(account, ui.queue, "Mais ouvidas", "page:top", "soft small")
+    } else {
+        let _ = text_button(account, ui.queue, "Entrar", "page:account", "soft small")
+        let _ = text_button(account, ui.queue, "Configurar Soloist", "page:devices", "soft small")
+    }
+    if !app.rows.is_empty() { let _ = label(page, "Ouça de novo", "subhead section-heading") }
+}
+
+priv fn row_color(i: u64) -> str {
+    match i % 4 { 0 => "plum", 1 => "ruby", 2 => "blue", _ => "mint" }
+}
+
+priv fn track_main(parent: u64, ui: Ui, item: Track, path: str, action: str, color: str, small: bool, active: bool) needs { Gtk, Canvas, Platform } {
+    let main = button(parent, ui.queue, action, "track-main")
+    Gtk.expand(main, 1)
+    let content = row(0, 12, "")
+    draw_cover(content, path, if small { 36 } else { 44 }, color)
+    let details = col(content, 3, "")
+    Gtk.valign(details, 3)
+    let title = line(details, title_of(item), "title")
+    mark(title, c"active", active)
+    let subtitle = if item.unavailable { "Indisponível" } else if !item.artist.is_empty() { item.artist.clone() } else {
+        match item.kind {
+            "playlist" => "Playlist",
+            "artist" => "Artista",
+            "album" => "Álbum",
+            "show" => "Podcast",
+            "episode" => "Episódio",
+            _ => "Arquivo local",
+        }
+    }
+    let _ = line(details, subtitle, "secondary")
+    Gtk.child(main, content)
+    Gtk.sensitive(main, flag(!item.unavailable))
+    tooltip(main, title_of(item))
+}
+
+priv fn track_actions(parent: u64, app: App, item: Track, index: u64, editing: bool) needs { Gtk } {
+    let can_edit = editing && app.sort.is_empty()
+    if !playable(item) && !can_edit && is_file(item) { return }
+    let queue = app.ui.queue
+    let popover = context_button(parent, "Ações da faixa")
+    let body = col(0, 2, "context-list")
+    Gtk.request(body, 190, -1)
+    let i = index
+    if playable(item) {
+        context_action(body, popover, queue, "list-add", "Adicionar à fila", "enqueue:$i", false)
+        if is_file(item) {
+            context_action(body, popover, queue, "go-top", "Tocar a seguir", "first:$i", false)
+        }
+        context_action(body, popover, queue, "folder-new", "Adicionar à playlist", "add:$i", false)
+    }
+    if !is_file(item) {
+        context_action(body, popover, queue, "edit-copy", "Copiar link", "copy:$i", false)
+    }
+    if can_edit {
+        if i > 0 { context_action(body, popover, queue, "go-up", "Mover para cima", "up:$i", false) }
+        if i + 1 < app.rows.len() { context_action(body, popover, queue, "go-down", "Mover para baixo", "down:$i", false) }
+        context_action(body, popover, queue, "list-remove", "Remover da playlist", "remove:$i", true)
+    }
+    Gtk.popover_child(popover, body)
+}
+
+priv fn draw_rows(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
+    let ui = app.ui
+    let table = col(ui.page, 2, "library-list")
+    let compact = app.tiny || app.drawer || app.narrow
+    let editing = app.route.page == "list" || (app.route.page == "detail" && item_kind(app.route.value) == "playlist")
+    let current = app.player.track.uri.clone()
+    for i in 0..std.num.min(app.rows.len(), app.page_size) {
+        let item = app.rows[i].clone()
+        let path = art_path(mut app, bus, item, false)
+        let entry = row(table, 6, "track")
+        let active = item.uri == current
+        mark(entry, c"playing", active)
+        if !compact {
+            let number = label(entry, "${i + 1}", "time")
+            Gtk.request(number, 28, -1)
+            Gtk.xalign(number, 0.5)
+        }
+        track_main(entry, ui, item, path, "open:$i", row_color(i), false, active)
+        if !compact && !item.album.is_empty() {
+            let album = button(entry, ui.queue, "album:$i", "tight")
+            let text = line(0, item.album, "secondary")
+            Gtk.expand(text, 0)
+            Gtk.request(text, 148, -1)
+            Gtk.child(album, text)
+            tooltip(album, item.album)
+        }
+        if playable(item) {
+            let liked = is_saved(app, item)
+            let caption = if liked { "Remover dos favoritos" } else { "Favoritar" }
+            let star = icon_button(entry, ui.queue, if liked { "starred" } else { "non-starred" }, caption, "like:$i", "tight")
+            mark(star, c"active", liked)
+        }
+        if item.duration > 0 && !app.tiny {
+            let length = label(entry, duration_text(item.duration), "time")
+            Gtk.request(length, 40, -1)
+            Gtk.xalign(length, 1.0)
+        }
+        track_actions(entry, app, item, i, editing)
+    }
+    if app.rows.len() > app.page_size || !app.next.is_empty() {
+        let more = text_button(ui.page, ui.queue, "Mostrar mais", "more", "soft")
+        Gtk.sensitive(more, flag(!app.loading))
+    }
+}
+
+priv fn draw_drawer(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
+    let ui = app.ui
+    clear_box(ui.drawer)
+    let head = row(ui.drawer, 4, "drawer-header")
+    let _ = label(head, "Fila", "subhead")
+    spacer(head)
+    let _ = icon_button(head, ui.queue, "window-close", "Fechar fila", "drawer", "")
+    let content = col(0, 5, "")
+    let _ = scroll_box(ui.drawer, content)
+    if !app.player.track.uri.is_empty() {
+        let item = app.player.track.clone()
+        let path = art_path(mut app, bus, item, true)
+        let _ = label(content, "Em reprodução", "section")
+        track_main(content, ui, item, path, "page:now", "ruby", true, true)
+    }
+    if app.source == .Local {
+        let head_manual = row(content, 5, "")
+        let _ = label(head_manual, "A seguir", "section")
+        spacer(head_manual)
+        if !app.session.queue.manual.is_empty() {
+            let _ = icon_button(head_manual, ui.queue, "edit-clear-all", "Limpar fila manual", "clear-queue", "tight")
+        }
+        let count = app.session.queue.manual.len()
+        for i in 0..std.num.min(count, 100) {
+            let item = app.session.queue.manual[i].clone()
+            let path = art_path(mut app, bus, item, false)
+            let entry = row(content, 0, "")
+            track_main(entry, ui, item, path, "jump:$i", row_color(i), true, false)
+            if i > 0 { let _ = icon_button(entry, ui.queue, "go-up", "Subir", "queue-up:$i", "tight") }
+            if i + 1 < count { let _ = icon_button(entry, ui.queue, "go-down", "Descer", "queue-down:$i", "tight") }
+            let _ = icon_button(entry, ui.queue, "window-close", "Remover", "queue-remove:$i", "tight")
+        }
+        if count == 0 { paragraph(content, "Abra as ações de uma faixa para adicioná-la à fila.", "secondary") }
+        if !app.session.queue.upcoming.is_empty() {
+            let _ = label(content, "Na sequência", "section")
+            let _ = line(content, app.session.queue.label, "secondary")
+        }
+        for i in 0..std.num.min(app.session.queue.upcoming.len(), 100) {
+            let index = app.session.queue.upcoming[i]
+            if index >= app.session.queue.context.len() { continue }
+            let item = app.session.queue.context[index].clone()
+            let path = art_path(mut app, bus, item, false)
+            track_main(content, ui, item, path, "jump:${count + i}", row_color(i), true, false)
+        }
+    } else {
+        let _ = label(content, "A seguir", "section")
+        if app.external_queue.is_empty() { paragraph(content, "A fila do dispositivo está vazia.", "secondary") }
+        for i in 0..app.external_queue.len() {
+            let item = app.external_queue[i].clone()
+            let path = art_path(mut app, bus, item, false)
+            track_main(content, ui, item, path, "remote-row:$i", row_color(i), true, false)
+        }
+    }
+}

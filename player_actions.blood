@@ -1,0 +1,182 @@
+namespace bloodfy
+
+priv fn previous(mut app: App, bus: Bus) needs { Audio, std.Unsafe, std.sys.Fs } {
+    if app.source != .Local {
+        remote_command(mut app, bus, "previous", "")
+        return
+    }
+    if !playable(app.session.queue.current) { return }
+    previous_track(mut app.session.queue)
+    local_start(mut app, bus)
+}
+
+priv fn add_to_queue(mut app: App, bus: Bus, item: Track, first: bool) needs { Audio } {
+    if !playable(item) { return }
+    if is_file(item) {
+        enqueue(mut app.session.queue, item, first)
+        app.save_session = true
+        app.redraw_queue = true
+        notify(mut app, if first { "Vai tocar a seguir na fila local." } else { "Adicionada à fila local." })
+        return
+    }
+    let uri = spotify_uri(item.uri)
+    if !uri.is_empty() && use_streaming(mut app, bus) {
+        remote_command(mut app, bus, "enqueue", uri)
+        notify(mut app, "Enviando para a fila do Spotify…")
+    }
+}
+
+priv fn queue_action(mut app: App, bus: Bus, op: str, index: u64) needs { Audio, std.Unsafe, std.sys.Fs } {
+    if app.source != .Local {
+        if op == "remote-row" && index < app.external_queue.len() {
+            let target = app.external_queue[index].clone()
+            stream_track(mut app, bus, target)
+        }
+        return
+    }
+    let count = app.session.queue.manual.len()
+    match op {
+        "jump" => {
+            if queue_jump(mut app.session.queue, index, app.session.preferences) { local_start(mut app, bus) }
+        },
+        "clear-queue" => { app.session.queue.manual.clear() },
+        "queue-remove" if index < count => { let _ = try app.session.queue.manual.remove(index) },
+        "queue-up" if index > 0 && index < count => { reorder(mut app.session.queue.manual, index, index - 1) },
+        "queue-down" if index < count && index + 1 < count => { reorder(mut app.session.queue.manual, index, index + 1) },
+        _ => { return },
+    }
+    app.redraw_queue = true
+    app.save_session = true
+}
+
+priv fn show_related(mut app: App, bus: Bus, item: Track, artist: bool) needs { Audio } {
+    let uri = if artist { item.artist_uri.clone() } else { item.album_uri.clone() }
+    let name = if artist { item.artist.clone() } else { item.album.clone() }
+    if !spotify_uri(uri).is_empty() && app.online {
+        let target = Track { uri: uri.clone(), title: name.clone(), kind: item_kind(uri), cover: item.cover.clone() }
+        open_item(mut app, bus, target)
+    } else if is_file(item) && !name.is_empty() {
+        navigate(mut app, bus, Route { page: "search", category: "local", value: name })
+    } else if !name.is_empty() {
+        do_search(mut app, bus, name)
+    }
+}
+
+priv fn row_action(mut app: App, bus: Bus, op: str, index: u64) needs { Gtk, Audio, std.Unsafe, std.sys.Fs } {
+    if index >= app.rows.len() { return }
+    let item = app.rows[index].clone()
+    match op {
+        "open" => {
+            if playable(item) {
+                play_row(mut app, bus, index)
+            } else if !item.unavailable {
+                open_item(mut app, bus, item)
+            }
+        },
+        "like" => { favorite(mut app, bus, item) },
+        "add" => { begin_add(mut app, bus, item) },
+        "first" | "enqueue" => { add_to_queue(mut app, bus, item, op == "first") },
+        "album" => { show_related(mut app, bus, item, false) },
+        "copy" => {
+            let link = spotify_link(item.uri)
+            if !link.is_empty() {
+                copy_text(link)
+                notify(mut app, "Link copiado.")
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn preset(name: str) -> Vec<i64> {
+    match name {
+        "bass" => [6, 5, 4, 2, 0, -1, -1, 0, 1, 1],
+        "voice" => [-4, -3, -1, 1, 3, 4, 4, 2, 0, -2],
+        "bright" => [-2, -1, 0, 0, 0, 1, 2, 4, 5, 4],
+        _ => Vec.filled(10, 0),
+    }
+}
+
+priv fn setting_action(mut app: App, op: str, value: str, index: u64) needs { Gtk } {
+    match op {
+        "theme" | "accent" => {
+            if op == "theme" { app.session.preferences.theme = value.clone() }
+            else { app.session.preferences.accent = value.clone() }
+            refresh_style(app)
+            app.redraw = true
+        },
+        "timer" => {
+            app.sleep_track = value == "track"
+            app.sleep_at = if index > 0 && index <= 1440 { clock_ms() + index * 60000 } else { 0 }
+            app.redraw = true
+            return
+        },
+        "gain" if index < 10 && app.ui.gains[index] != 0 => {
+            let db = Gtk.get_value(app.ui.gains[index]).to_i64()
+            app.session.preferences.equalizer[index] = std.num.clamp(db, -12, 12)
+            app.filter_at = clock_ms()
+        },
+        "eq" | "normalize" => {
+            if op == "eq" { app.session.preferences.equalizer = preset(value) }
+            else { app.session.preferences.normalize = !app.session.preferences.normalize }
+            app.redraw = true
+            app.filter_at = clock_ms()
+        },
+        _ => { return },
+    }
+    app.save_session = true
+}
+
+priv fn transport(mut app: App, bus: Bus, op: str, value: str) needs { Audio, std.Unsafe, std.sys.Fs } {
+    match op {
+        "play-all" => { play_all(mut app, bus) },
+        "toggle" | "play" | "pause" => {
+            let play = if op == "toggle" { !app.player.playing } else { op == "play" }
+            pause_or_resume(mut app, bus, play)
+        },
+        "previous" => { previous(mut app, bus) },
+        "next" => { next_track(mut app, bus, false) },
+        "shuffle" | "repeat" => { change_mode(mut app, bus, op, value) },
+        "seek" => { app.seek_at = clock_ms() },
+        "volume" => { app.volume_at = clock_ms() },
+        "mute" => {
+            app.session.preferences.muted = !app.session.preferences.muted
+            if !app.session.preferences.muted && app.session.preferences.volume == 0 { app.session.preferences.volume = 40 }
+            set_volume(mut app, bus)
+        },
+        "louder" | "quieter" => {
+            let volume = app.session.preferences.volume
+            app.session.preferences.volume = if op == "louder" { std.num.min(volume + 5, 100) }
+                else if volume >= 5 { volume - 5 } else { 0 }
+            app.session.preferences.muted = false
+            set_volume(mut app, bus)
+        },
+        "current-artist" | "current-album" => {
+            let item = app.player.track.clone()
+            show_related(mut app, bus, item, op == "current-artist")
+        },
+        _ => {},
+    }
+}
+
+priv fn apply_sliders(mut app: App, bus: Bus, now: u64) needs { Gtk, Audio } {
+    if app.seek_at != 0 && now > app.seek_at + 135 {
+        let value = std.num.clamp(Gtk.get_value(app.ui.position), 0.0, 10000.0)
+        let position = (app.player.track.duration.to_f64() * value / 10000.0).to_u64()
+        app.seek_at = 0
+        seek_to(mut app, bus, position)
+    }
+    if app.volume_at != 0 && now > app.volume_at + 95 {
+        let volume = std.num.clamp(Gtk.get_value(app.ui.volume), 0.0, 100.0)
+        app.volume_at = 0
+        app.session.preferences.volume = volume.to_u64()
+        app.session.preferences.muted = false
+        set_volume(mut app, bus)
+    }
+    if app.filter_at != 0 && now > app.filter_at + 135 {
+        app.filter_at = 0
+        if !audio_set(app.audio, c"af", equalizer_filter(app.session.preferences)) {
+            notify(mut app, "Não foi possível aplicar os filtros de áudio.")
+        }
+    }
+}

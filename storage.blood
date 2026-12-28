@@ -1,0 +1,64 @@
+namespace bloodfy
+
+priv struct Paths {
+    config: str
+    data: str
+    cache: str
+    runtime: str
+}
+
+priv fn base_dir(key: str, fallback: str) -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var(key) ?? ""
+    if dir.starts_with("/") { dir.clone() } else { fallback.clone() }
+}
+
+priv fn directories() -> Paths needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let data = base_dir("XDG_DATA_HOME", "$home/.local/share")
+    let config = base_dir("XDG_CONFIG_HOME", "$home/.config")
+    let cache = base_dir("XDG_CACHE_HOME", "$home/.cache")
+    let runtime = base_dir("XDG_RUNTIME_DIR", "$cache/bloodfy/runtime")
+    Paths {
+        config: "$config/bloodfy",
+        data: "$data/bloodfy",
+        cache: "$cache/bloodfy",
+        runtime: "$runtime/bloodfy",
+    }
+}
+
+priv fn prepare(paths: Paths) -> bool needs { std.sys.Fs } {
+    for dir in [paths.config.clone(), paths.data.clone(), "${paths.cache}/covers", paths.runtime.clone()] {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    }
+    true
+}
+
+priv fn read_text(path: str, limit: u64) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, limit) ?? std.bytes.Bytes.new()
+    bytes.to_str() ?? ""
+}
+
+priv fn save_text(path: str, value: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_atomic(path, value)).is_ok()
+}
+
+priv fn load_session(paths: Paths) -> Session needs { std.sys.Fs } {
+    let json = read_text("${paths.config}/session.json", 33554432)
+    let state = std.json.decode<Session>(json) ?? Session {}
+    state.preferences.volume = std.num.min(state.preferences.volume, 100)
+    if state.preferences.equalizer.len() != 10 {
+        state.preferences.equalizer = Vec.filled(10, 0)
+    }
+    for gain in mut state.preferences.equalizer {
+        gain = std.num.clamp(gain, -12, 12)
+    }
+    if state.queue.index >= state.queue.context.len() { state.queue.index = 0 }
+    let total = state.queue.context.len()
+    state.queue.upcoming = [i for i in state.queue.upcoming if i < total]
+    state
+}
+
+priv fn load_collection(paths: Paths) -> Collection needs { std.sys.Fs } {
+    let json = read_text("${paths.data}/library.json", 100663296)
+    std.json.decode<Collection>(json) ?? Collection {}
+}

@@ -1,0 +1,352 @@
+namespace bloodfy
+
+priv fn web_control(op: str, value: str, device: str) -> Job {
+    let target = url_encode(device)
+    let arg = url_encode(value)
+    let base = "/me/player"
+    let job = Job { kind: "web_control", method: "PUT" }
+    match op {
+        "play" => {
+            job.path = "$base/play?device_id=$target"
+            if !value.is_empty() {
+                let uri = spotify_uri(value)
+                if uri.is_empty() { return Job { kind: "invalid" } }
+                let key = item_kind(uri)
+                job.body = if key == "track" || key == "episode" {
+                    "{\"uris\":[\"$uri\"]}"
+                } else {
+                    "{\"context_uri\":\"$uri\"}"
+                }
+            }
+        },
+        "context" => {
+            job.path = "$base/play?device_id=$target"
+            job.body = value.clone()
+        },
+        "pause" => { job.path = "$base/pause?device_id=$target" },
+        "next" | "previous" => {
+            job.method = "POST"
+            job.path = "$base/$op?device_id=$target"
+        },
+        "seek" => { job.path = "$base/seek?position_ms=$arg&device_id=$target" },
+        "volume" => { job.path = "$base/volume?volume_percent=$arg&device_id=$target" },
+        "shuffle" => {
+            let state = if value == "on" { "true" } else { "false" }
+            job.path = "$base/shuffle?state=$state&device_id=$target"
+        },
+        "repeat" => { job.path = "$base/repeat?state=$arg&device_id=$target" },
+        "enqueue" => {
+            job.method = "POST"
+            job.path = "$base/queue?uri=$arg&device_id=$target"
+        },
+        "transfer" => {
+            job.path = base
+            job.body = "{\"device_ids\":[${std.json.encode(device)}]}"
+            job.kind = "transfer"
+            job.key = device.clone()
+        },
+        _ => { job.kind = "invalid" },
+    }
+    job
+}
+
+priv fn remote_command(mut app: App, bus: Bus, op: str, value: str) {
+    app.play_ticket += 1
+    let ticket = app.play_ticket
+    app.last_change = clock_ms()
+    app.last_queue = 0
+    if app.source == .Soloist {
+        let _ = bus.solo.send(Job { kind: "solo_control", path: op.clone(), body: value.clone(), ticket })
+    } else if app.source == .Connect && app.online && !app.device.is_empty() {
+        let job = web_control(op, value, app.device)
+        job.ticket = ticket
+        if job.kind != "invalid" { let _ = bus.api.send(job) }
+    }
+}
+
+priv fn set_current(mut app: App, item: Track) {
+    app.stopped = false
+    app.player.track = item.clone()
+    if !item.uri.is_empty() && is_file(item) {
+        remember(mut app.library.recent, item)
+        app.save_library = true
+    }
+    app.redraw_deck = true
+    app.redraw_queue = true
+    if app.route.page != "account" && app.route.page != "devices" && app.ui.detail == 0 {
+        app.redraw = true
+    }
+}
+
+priv fn local_start(mut app: App, bus: Bus) needs { Audio, std.Unsafe, std.sys.Fs } {
+    let track = app.session.queue.current.clone()
+    if !is_file(track) || !(std.sys.Fs.exists(track.uri) ?? false) {
+        notify(mut app, "Arquivo indisponível. Confira a pasta da biblioteca.")
+        return
+    }
+    if app.audio == 0 {
+        notify(mut app, "Falha ao iniciar o motor de áudio local.")
+        return
+    }
+    if app.source != .Local && app.player.playing { remote_command(mut app, bus, "pause", "") }
+    while audio_event(app.audio) != .Empty {}
+    let offset = app.session.queue.position
+    if !audio_play(app.audio, track.uri, offset, false) {
+        notify(mut app, "Falha ao abrir este arquivo.")
+        return
+    }
+    app.source = .Local
+    app.player = Playback { active: true, playing: true, position: offset }
+    app.loaded = false
+    app.loading_file = true
+    audio_volume(app.audio, app.session.preferences)
+    set_current(mut app, track)
+    app.save_session = true
+}
+
+priv fn use_streaming(mut app: App, bus: Bus) -> bool needs { Audio } {
+    let target = if !app.device.is_empty() && app.online { Source.Connect }
+        else if app.solo_status == "ready" { Source.Soloist }
+        else {
+            to_page(mut app, bus, "devices")
+            notify(mut app, "Escolha um aparelho do Spotify Connect ou pareie o Bloodfy com o Soloist.")
+            return false
+        }
+    if app.source == .Local { audio_stop(app.audio) }
+    app.source = target
+    app.loaded = false
+    app.loading_file = false
+    true
+}
+
+priv fn stream_track(mut app: App, bus: Bus, item: Track) needs { Audio } {
+    let uri = spotify_uri(item.uri)
+    if uri.is_empty() {
+        notify(mut app, "Link do Spotify inválido.")
+        return
+    }
+    if !use_streaming(mut app, bus) { return }
+    remote_command(mut app, bus, "play", uri)
+    let name = if app.source == .Soloist { "Bloodfy" } else { app.device_name.clone() }
+    app.player = Playback { name, playing: true, active: true }
+    app.position_at = clock_ms()
+    set_current(mut app, item)
+}
+
+priv fn play_row(mut app: App, bus: Bus, index: u64) needs { Audio, std.Unsafe, std.sys.Fs } {
+    if index >= app.rows.len() { return }
+    let item = app.rows[index].clone()
+    if !playable(item) { return }
+    if !is_file(item) {
+        stream_track(mut app, bus, item)
+        return
+    }
+    let context: Vec<Track> = []
+    let position: u64 = 0
+    for i in 0..app.rows.len() {
+        if !is_file(app.rows[i]) || !playable(app.rows[i]) { continue }
+        if i == index { position = context.len() }
+        context.push(app.rows[i].clone())
+    }
+    let title = heading(app.route)
+    if start_context(mut app.session.queue, context, position, title, app.session.preferences) {
+        local_start(mut app, bus)
+    }
+}
+
+priv fn play_all(mut app: App, bus: Bus) needs { Audio, std.Unsafe, std.sys.Fs } {
+    if app.route.page == "detail" && app.sort.is_empty() && item_kind(app.route.value) != "artist" {
+        let context = app.route.parent.clone()
+        stream_track(mut app, bus, context)
+        return
+    }
+    let count = app.rows.len()
+    if count == 0 { return }
+    let start = if app.session.preferences.shuffle { std.perf.now_ns() % count } else { 0 }
+    for i in 0..count {
+        let index = (start + i) % count
+        if playable(app.rows[index]) {
+            play_row(mut app, bus, index)
+            return
+        }
+    }
+}
+
+priv fn pause_or_resume(mut app: App, bus: Bus, play: bool) needs { Audio, std.Unsafe, std.sys.Fs } {
+    if play { app.stopped = false }
+    if app.source != .Local {
+        let op = if play { "play" } else { "pause" }
+        let time = current_time(app)
+        remote_command(mut app, bus, op, "")
+        app.player.position = time
+        app.position_at = clock_ms()
+    } else if !app.loaded && !app.loading_file {
+        if !play { return }
+        if playable(app.session.queue.current) {
+            local_start(mut app, bus)
+        } else if !app.session.queue.manual.is_empty() {
+            if advance(mut app.session.queue, app.session.preferences, false) { local_start(mut app, bus) }
+        } else if !app.rows.is_empty() {
+            play_all(mut app, bus)
+        } else if !app.library.files.is_empty() {
+            to_page(mut app, bus, "local")
+            play_all(mut app, bus)
+        } else if app.solo_status == "ready" {
+            app.source = .Soloist
+            remote_command(mut app, bus, "play", "")
+        } else {
+            notify(mut app, "Selecione uma faixa para tocar.")
+        }
+        return
+    } else {
+        let _ = audio_set(app.audio, c"pause", if play { "no" } else { "yes" })
+    }
+    app.player.playing = play
+    app.redraw_deck = true
+}
+
+priv fn next_track(mut app: App, bus: Bus, natural: bool) needs { Audio, std.Unsafe, std.sys.Fs } {
+    if app.source != .Local {
+        remote_command(mut app, bus, "next", "")
+        return
+    }
+    if natural && app.sleep_track {
+        app.sleep_track = false
+        app.player.playing = false
+        app.session.queue.position = 0
+        app.player.position = 0
+        app.redraw_deck = true
+        return
+    }
+    if advance(mut app.session.queue, app.session.preferences, natural) {
+        local_start(mut app, bus)
+    } else {
+        if app.loaded || app.loading_file { audio_stop(app.audio) }
+        app.loaded = false
+        app.loading_file = false
+        app.player.playing = false
+        app.stopped = true
+        app.player.position = 0
+        app.session.queue.position = 0
+        app.redraw_deck = true
+    }
+    app.save_session = true
+}
+
+priv fn seek_to(mut app: App, bus: Bus, ms: u64) needs { Audio } {
+    app.seeked = true
+    let limit = app.player.track.duration
+    let position = if limit == 0 { ms } else { std.num.min(ms, limit) }
+    if app.source == .Local {
+        if app.loaded { let _ = audio_seek(app.audio, position) }
+        app.session.queue.position = position
+        app.save_session = true
+    } else {
+        remote_command(mut app, bus, "seek", "$position")
+    }
+    app.player.position = position
+    app.position_at = clock_ms()
+}
+
+priv fn set_volume(mut app: App, bus: Bus) needs { Audio } {
+    let prefs = app.session.preferences.clone()
+    if app.source == .Local {
+        audio_volume(app.audio, prefs)
+    } else {
+        let value = if prefs.muted { 0 } else { prefs.volume }
+        remote_command(mut app, bus, "volume", "$value")
+    }
+    app.redraw_deck = true
+    app.save_session = true
+}
+
+priv fn change_mode(mut app: App, bus: Bus, op: str, requested: str) {
+    if op == "repeat" {
+        let next = match app.session.preferences.repeat { "off" => "context", "context" => "track", _ => "off" }
+        let value = if requested.is_empty() { next } else { requested.clone() }
+        app.session.preferences.repeat = value.clone()
+        if app.source != .Local { remote_command(mut app, bus, "repeat", value) }
+    } else {
+        let shuffle = if requested.is_empty() { !app.session.preferences.shuffle } else { requested == "on" }
+        app.session.preferences.shuffle = shuffle
+        if app.source == .Local {
+            order_remaining(mut app.session.queue, shuffle, std.perf.now_ns())
+        } else {
+            remote_command(mut app, bus, "shuffle", if shuffle { "on" } else { "off" })
+        }
+        app.redraw_queue = true
+    }
+    app.redraw_deck = true
+    app.save_session = true
+}
+
+priv fn tick_audio(mut app: App, bus: Bus) needs { Audio, std.Unsafe, std.sys.Fs } {
+    if app.source != .Local { return }
+    for _ in 0..64 {
+        match audio_event(app.audio) {
+            .Empty => { break },
+            .Loaded => {
+                app.loading_file = false
+                app.loaded = true
+                app.player.track.duration = ms_from_seconds(audio_get(app.audio, c"duration"))
+                app.session.queue.current.duration = app.player.track.duration
+                app.redraw_deck = true
+            },
+            .End if app.loaded => {
+                app.loaded = false
+                next_track(mut app, bus, true)
+                break
+            },
+            .Failed => {
+                app.loaded = false
+                app.loading_file = false
+                app.player.playing = false
+                notify(mut app, "O decodificador não conseguiu reproduzir este arquivo.")
+                app.redraw_deck = true
+            },
+            _ => {},
+        }
+    }
+    if app.loaded && app.seek_at == 0 {
+        let seconds = audio_get(app.audio, c"time-pos")
+        if !seconds.is_empty() {
+            app.player.position = ms_from_seconds(seconds)
+            app.session.queue.position = app.player.position
+        }
+        if app.player.playing && clock_ms() > app.last_save + 10000 { app.save_session = true }
+    }
+}
+
+priv fn media_control(mut app: App, bus: Bus, op: str, value: str) needs { Audio } {
+    match op {
+        "stop" => {
+            if app.source == .Local {
+                audio_stop(app.audio)
+                app.loaded = false
+                app.loading_file = false
+                app.session.queue.position = 0
+                app.save_session = true
+            } else {
+                remote_command(mut app, bus, "pause", "")
+            }
+            app.player.position = 0
+            app.player.playing = false
+            app.stopped = true
+            app.redraw_deck = true
+        },
+        "position" => {
+            if (try std.num.parse_u64(value)).ok() is .Some(position) { seek_to(mut app, bus, position) }
+        },
+        "relative-seek" => {
+            let delta = std.num.clamp(std.num.parse_i64(value) ?? 0, -31536000000, 31536000000)
+            let now = std.num.min(current_time(app), 31536000000).to_i64()
+            seek_to(mut app, bus, std.num.max(0, now + delta).to_u64())
+        },
+        "absolute-volume" => {
+            app.session.preferences.volume = std.num.min(std.num.parse_u64(value) ?? 0, 100)
+            app.session.preferences.muted = false
+            set_volume(mut app, bus)
+        },
+        _ => {},
+    }
+}

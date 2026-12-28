@@ -1,0 +1,199 @@
+namespace bloodfy
+
+priv fn is_saved(app: App, item: Track) -> bool {
+    if is_file(item) { return track_index(app.library.liked, item.uri).is_some() }
+    app.membership.lookup(item.uri) ?? false
+}
+
+priv fn check_membership(mut app: App, bus: Bus, items: Vec<Track>) {
+    if !app.online { return }
+    let uris: Vec<str> = []
+    for item in items {
+        if is_file(item) || item.uri.is_empty() || app.membership.lookup(item.uri).is_some() { continue }
+        if !spotify_uri(item.uri).is_empty() && !uris.contains(item.uri) { uris.push(item.uri.clone()) }
+        if uris.len() >= 40 { break }
+    }
+    if uris.is_empty() { return }
+    let key = std.text.join(uris, ",")
+    if key == app.last_membership { return }
+    app.last_membership = key.clone()
+    let _ = bus.api.send(Job { kind: "membership", key: key.clone(), path: "/me/library/contains?uris=${url_encode(key)}" })
+}
+
+priv fn favorite(mut app: App, bus: Bus, item: Track) {
+    if item.uri.is_empty() { return }
+    if !is_file(item) {
+        if !app.online {
+            to_page(mut app, bus, "account")
+            notify(mut app, "Entre no Spotify para salvar na biblioteca.")
+            return
+        }
+        let uri = spotify_uri(item.uri)
+        if uri.is_empty() { return }
+        let _ = bus.api.send(Job { kind: "toggle_saved", key: uri.clone(), path: "/me/library?uris=${url_encode(uri)}" })
+        return
+    }
+    let added = toggle_saved(mut app.library.liked, item)
+    app.save_library = true
+    app.redraw_deck = true
+    if app.route.page == "saved" { reload_rows(mut app, bus) }
+    if app.ui.detail == 0 && app.ui.key == 0 { app.redraw = true }
+    notify(mut app, if added { "Adicionada às favoritas locais." } else { "Removida das favoritas locais." })
+}
+
+priv fn open_list(mut app: App, bus: Bus, index: u64) {
+    if index >= app.library.lists.len() { return }
+    let name = app.library.lists[index].name.clone()
+    navigate(mut app, bus, Route { page: "list", title: name, list: index })
+}
+
+priv fn list_path(uri: str) -> str {
+    if item_kind(uri) != "playlist" { return "" }
+    let parts = uri.split(":")
+    if parts.len() != 3 || parts[0] != "spotify" { return "" }
+    "/playlists/${parts[2]}"
+}
+
+priv fn begin_add(mut app: App, bus: Bus, item: Track) {
+    if !playable(item) { return }
+    app.selected = item.clone()
+    navigate(mut app, bus, Route { page: "add-to", parent: item.clone() })
+}
+
+priv fn submit_list(mut app: App, bus: Bus, op: str) needs { Gtk } {
+    if app.ui.detail == 0 { return }
+    let title = (Gtk.text(app.ui.detail) ?? "").trim()
+    if title.is_empty() || title.len() > 256 {
+        notify(mut app, "Digite um nome para a playlist.")
+        return
+    }
+    let index = app.route.list
+    if op == "create-remote" || op == "rename-remote" {
+        if !app.online { return }
+        let name = std.json.encode(title)
+        if op == "create-remote" {
+            let _ = bus.api.send(Job {
+                kind: "created", method: "POST", path: "/me/playlists", body: "{\"name\":$name,\"public\":false}", ticket: app.ticket,
+            })
+        } else {
+            let path = list_path(app.route.parent.uri)
+            if path.is_empty() { return }
+            let _ = bus.api.send(Job {
+                kind: "renamed", method: "PUT", path, body: "{\"name\":$name}", key: title.clone(), ticket: app.ticket,
+            })
+        }
+        return
+    }
+    for i in 0..app.library.lists.len() {
+        if op == "rename-local" && i == index { continue }
+        if fold(app.library.lists[i].name) == fold(title) {
+            notify(mut app, "Já existe uma playlist local com esse nome.")
+            return
+        }
+    }
+    if op == "rename-local" && index < app.library.lists.len() {
+        app.library.lists[index].name = title.clone()
+    } else if op == "create-local" && create_list(mut app.library, title) {
+        index = app.library.lists.len() - 1
+        if playable(app.route.parent) { app.library.lists[index].items.push(app.route.parent.clone()) }
+    } else {
+        notify(mut app, "Confira o nome da playlist.")
+        return
+    }
+    app.save_library = true
+    app.forward.clear()
+    switch_page(mut app, bus, Route { page: "list", title, list: index })
+}
+
+priv fn insert_song(mut app: App, bus: Bus, online: bool, index: u64) {
+    let item = app.route.parent.clone()
+    if !playable(item) { return }
+    if online {
+        if !app.online || is_file(item) || index >= app.playlists.len() { return }
+        let path = list_path(app.playlists[index].uri)
+        let uri = spotify_uri(item.uri)
+        if path.is_empty() || uri.is_empty() { return }
+        let _ = bus.api.send(Job {
+            kind: "added", method: "POST", path: "$path/items", body: "{\"uris\":[\"$uri\"]}", ticket: app.ticket,
+        })
+        return
+    }
+    if index >= app.library.lists.len() { return }
+    if add_unique(mut app.library.lists[index].items, item) {
+        app.save_library = true
+        notify(mut app, "Adicionada a ${app.library.lists[index].name}.")
+    } else {
+        notify(mut app, "Essa faixa já está na playlist.")
+    }
+    navigate_history(mut app, bus, false)
+}
+
+priv fn change_list(mut app: App, bus: Bus, op: str, index: u64) {
+    if !app.sort.is_empty() || index >= app.rows.len() { return }
+    let to = index
+    if op == "up" && index > 0 { to -= 1 }
+    if op == "down" && index + 1 < app.rows.len() { to += 1 }
+    if op != "remove" && to == index { return }
+    if app.route.page == "list" {
+        let list = app.route.list
+        if list >= app.library.lists.len() { return }
+        if op == "remove" {
+            let _ = try app.library.lists[list].items.remove(index)
+        } else {
+            reorder(mut app.library.lists[list].items, index, to)
+        }
+        app.save_library = true
+        reload_rows(mut app, bus)
+    } else if app.route.page == "detail" && app.online {
+        let path = list_path(app.route.value)
+        if path.is_empty() { return }
+        if op == "remove" {
+            let uri = spotify_uri(app.rows[index].uri)
+            if uri.is_empty() { return }
+            let _ = bus.api.send(Job {
+                kind: "removed", method: "DELETE", path: "$path/items", ticket: app.ticket,
+                body: "{\"items\":[{\"uri\":\"$uri\"}]}",
+            })
+        } else {
+            let before = if to > index { to + 1 } else { to }
+            let _ = bus.api.send(Job {
+                kind: "reordered", method: "PUT", path: "$path/items", ticket: app.ticket,
+                body: "{\"range_start\":$index,\"insert_before\":$before,\"range_length\":1}",
+            })
+        }
+    }
+}
+
+priv fn list_action(mut app: App, bus: Bus, op: str, index: u64) needs { Gtk } {
+    let route = app.route.clone()
+    match op {
+        "list" => { open_list(mut app, bus, index) },
+        "online-list" if index < app.playlists.len() => {
+            let target = app.playlists[index].clone()
+            open_item(mut app, bus, target)
+        },
+        "new-list" => { to_page(mut app, bus, "new-list") },
+        "edit-list" | "confirm-delete" | "edit-remote" => {
+            let page = if op == "confirm-delete" { "delete" } else { op.clone() }
+            navigate(mut app, bus, Route { page, list: route.list, parent: route.parent.clone() })
+        },
+        "delete-list" if route.page == "delete" && route.list < app.library.lists.len() => {
+            let _ = try app.library.lists.remove(route.list)
+            app.save_library = true
+            app.back.clear()
+            app.forward.clear()
+            switch_page(mut app, bus, Route {})
+            notify(mut app, "Playlist excluída do Bloodfy.")
+        },
+        "create-with" => { navigate(mut app, bus, Route { page: "new-list", parent: route.parent.clone() }) },
+        "create-local" | "create-remote" | "rename-local" | "rename-remote" => { submit_list(mut app, bus, op) },
+        "insert" | "insert-remote" => { insert_song(mut app, bus, op == "insert-remote", index) },
+        "remove" | "up" | "down" => { change_list(mut app, bus, op, index) },
+        "save-detail" => { favorite(mut app, bus, route.parent) },
+        "like-current" | "add-current" => {
+            let item = app.player.track.clone()
+            if op == "like-current" { favorite(mut app, bus, item) } else { begin_add(mut app, bus, item) }
+        },
+        _ => {},
+    }
+}

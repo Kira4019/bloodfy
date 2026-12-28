@@ -1,0 +1,64 @@
+namespace bloodfy
+
+priv fn theme_manager_page(mut app: App) needs { Gtk } {
+    let ui = app.ui
+    let prefs = app.session.preferences
+    let slot = prefs.css_slot
+    let has_theme = slot < prefs.css_themes.len()
+    let box = col(ui.page, 12, "card theme-manager")
+    let heading = row(box, 8, "")
+    let _ = line(heading, "Temas instalados", "subhead")
+    let _ = text_button(heading, ui.queue, "Novo", "css-new", "soft small")
+    let _ = text_button(heading, ui.queue, "Importar", "css-picker", "soft small")
+    let list = col(box, 4, "theme-list")
+    for i in 0..prefs.css_themes.len() {
+        let item = prefs.css_themes[i]
+        nav(list, ui, "text-css", item.name, "css-select:$i", i == slot && prefs.css_enabled)
+    }
+    if !app.css_pending_url.is_empty() {
+        paragraph(box, app.css_pending_url, "muted")
+        let confirm = row(box, 6, "")
+        let _ = text_button(confirm, ui.queue, "Baixar e instalar", "css-confirm", "primary")
+        let _ = text_button(confirm, ui.queue, "Cancelar", "css-cancel", "soft")
+    } else if app.css_download {
+        paragraph(box, "Baixando tema…", "muted")
+    } else {
+        let remote = row(box, 6, "")
+        app.ui.css_input = input(remote, ui.queue, "URL HTTPS do tema", "", "css-url")
+        let _ = text_button(remote, ui.queue, "Instalar por URL", "css-url", "soft small")
+    }
+    let css = if has_theme { prefs.css_themes[slot].css.clone() } else { "/* CSS GTK 4 */\n.bloodfy { color: inherit; }\n" }
+    let info = if !has_theme { "CSS GTK 4 · até 128 KiB · sem arquivos externos" }
+        else if prefs.css_themes[slot].source.starts_with("/") { "CSS GTK 4 · arquivo local" }
+        else if prefs.css_themes[slot].source.starts_with("https://") { "CSS GTK 4 · instalado por HTTPS" }
+        else { "CSS GTK 4 · criado no Bloodfy" }
+    paragraph(box, info, "detail")
+    let name = if has_theme { prefs.css_themes[slot].name.clone() } else { "" }
+    app.ui.css_name = input(box, ui.queue, "Nome do tema", name, "")
+    Gtk.max_length(app.ui.css_name, 96)
+    let edit = Gtk.text_view()
+    app.ui.css_editor = edit
+    Gtk.add_class(edit, c"mono")
+    Gtk.request(edit, -1, 150)
+    let _ = scroll_box(box, edit)
+    css_set_editor(edit, css)
+    let tools = row(box, 6, "")
+    let _ = text_button(tools, ui.queue, "Aplicar CSS", "css-save", "primary small")
+    let _ = text_button(tools, ui.queue, "Usar tema interno", "css-default", "soft small")
+    if has_theme {
+        let _ = text_button(tools, ui.queue, if prefs.css_enabled { "Desativar CSS" } else { "Ativar CSS" }, "css-toggle", "soft small")
+        let share = row(box, 6, "")
+        app.ui.css_export = input(share, ui.queue, "Caminho para exportar .css", "", "css-export")
+        let _ = icon_button(share, ui.queue, "document-save", "Exportar CSS", "css-export", "soft")
+        let _ = icon_button(share, ui.queue, "edit-copy", "Copiar CSS", "css-copy", "soft")
+        let manage = row(box, 6, "")
+        let source = prefs.css_themes[slot].source
+        if !source.is_empty() {
+            let _ = text_button(manage, ui.queue, "Recarregar origem", "css-reload", "soft small")
+        }
+        if source.starts_with("/") {
+            let _ = text_button(manage, ui.queue, if prefs.css_watch { "Parar de acompanhar arquivo" } else { "Acompanhar arquivo" }, "css-watch", "soft small")
+        }
+        let _ = text_button(manage, ui.queue, "Excluir tema", "css-delete", "soft small danger")
+    }
+}

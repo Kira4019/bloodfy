@@ -1,0 +1,160 @@
+namespace bloodfy
+
+priv fn account_page(mut app: App) needs { Gtk } {
+    let ui = app.ui
+    let section = col(ui.page, 15, "card")
+    if app.online {
+        let _ = label(section, app.user, "subhead")
+        let _ = label(section, "Conta conectada ao Spotify", "muted")
+        let actions = row(section, 10, "")
+        let _ = text_button(actions, ui.queue, "Minha biblioteca", "page:playlists", "primary")
+        let _ = text_button(actions, ui.queue, "Sair da conta", "logout", "soft danger")
+    } else if app.logging_in {
+        let _ = label(section, "Aguardando o navegador", "subhead")
+        paragraph(section, "Autorize o acesso na página do Spotify e volte ao Bloodfy.", "muted")
+        let _ = text_button(section, ui.queue, "Cancelar", "cancel-login", "soft")
+    } else {
+        let _ = label(section, "Acesso à biblioteca", "subhead")
+        paragraph(section, "Use o Client ID do seu aplicativo no painel do Spotify. Se precisar criar um, escolha Web API e cadastre este endereço de retorno.", "muted")
+        let actions = row(section, 10, "")
+        let _ = text_button(actions, ui.queue, "Abrir painel", "dashboard", "soft")
+        let url = label(actions, redirect_uri(), "mono secondary")
+        Gtk.selectable(url, 1)
+        let _ = icon_button(actions, ui.queue, "edit-copy", "Copiar endereço", "copy-redirect", "tight")
+        let login = row(section, 10, "")
+        app.ui.detail = input(login, ui.queue, "Client ID", app.session.preferences.client_id, "login")
+        Gtk.max_length(app.ui.detail, 64)
+        let _ = text_button(login, ui.queue, "Entrar no Spotify", "login", "primary")
+    }
+    let speaker = col(ui.page, 12, "card")
+    let _ = label(speaker, "Ouvir neste computador", "subhead")
+    paragraph(speaker, "O Soloist toca música do Spotify neste computador com Premium. Você também pode escolher outro dispositivo no Spotify Connect.", "muted")
+    let options = row(speaker, 8, "")
+    let _ = action_button(options, ui.queue, "audio-headphones", "Configurar reprodução", "page:devices", "soft")
+    let _ = text_button(options, ui.queue, "Arquivos locais", "page:local", "soft")
+}
+
+priv fn solo_description(status: str) -> str {
+    match status {
+        "installing" => "Baixando o Soloist diretamente do Spotify…",
+        "starting" => "Iniciando o dispositivo Bloodfy…",
+        "pair" => "No aplicativo oficial do Spotify, abra a lista de dispositivos e selecione Bloodfy para concluir o pareamento.",
+        "ready" => "Dispositivo Bloodfy conectado. Cole um link do Spotify na busca ou escolha uma faixa da biblioteca.",
+        "offline" => "O Soloist não respondeu. Confira sua chave, a versão e a conexão.",
+        _ => "Com Spotify Premium, gere uma chave pessoal do Soloist e cole aqui. Depois selecione Bloodfy na lista de dispositivos do Spotify para parear.",
+    }
+}
+
+priv fn devices_page(mut app: App) needs { Gtk } {
+    let ui = app.ui
+    let box = col(ui.page, 13, "card")
+    let head = row(box, 8, "")
+    let _ = icon(head, "audio-headphones", 22)
+    let _ = label(head, "Bloodfy · Spotify Soloist", "subhead")
+    paragraph(box, solo_description(app.solo_status), "muted")
+    let status = label(box, app.solo_version, "detail")
+    Gtk.show(status, flag(!app.solo_version.is_empty()))
+    if app.solo_status == "off" || app.solo_status == "offline" {
+        let form = row(box, 10, "")
+        app.ui.key = input(form, ui.queue, "Chave pessoal do Soloist", "", "solo-setup")
+        Gtk.reveal(app.ui.key, 0)
+        let _ = text_button(form, ui.queue, "Parear Bloodfy", "solo-setup", "primary")
+    }
+    let actions = row(box, 10, "")
+    if app.solo_status == "ready" {
+        let _ = text_button(actions, ui.queue, "Ouvir aqui", "solo-activate", "primary")
+    }
+    if app.solo_status == "off" || app.solo_status == "offline" {
+        let _ = text_button(actions, ui.queue, "Obter chave", "solo-dashboard", "soft")
+        if !app.solo_version.is_empty() {
+            let _ = text_button(actions, ui.queue, "Iniciar", "solo-start", "soft")
+        }
+        let _ = text_button(actions, ui.queue, if app.solo_version.is_empty() { "Instalar" } else { "Atualizar" }, "solo-install", "soft")
+    } else if app.solo_status != "installing" {
+        let _ = text_button(actions, ui.queue, "Desativar", "solo-stop", "soft")
+    }
+    let devices = col(ui.page, 12, "card")
+    let title = row(devices, 8, "")
+    let _ = label(title, "Spotify Connect", "subhead")
+    spacer(title)
+    if !app.online {
+        let _ = text_button(title, ui.queue, "Entrar", "page:account", "soft")
+        paragraph(devices, "Entre para ver e controlar os aparelhos da sua conta.", "muted")
+    } else {
+        let _ = icon_button(title, ui.queue, "view-refresh", "Atualizar dispositivos", "refresh-devices", "soft")
+        if app.devices.is_empty() { paragraph(devices, "Abra o Spotify no dispositivo desejado e atualize a lista.", "muted") }
+        for i in 0..app.devices.len() {
+            let device = app.devices[i]
+            let line = row(devices, 10, "")
+            let _ = icon(line, "audio-speakers", 22)
+            let text = col(line, 3, "")
+            let _ = label(text, device.title, "title")
+            let _ = label(text, device.artist, "secondary")
+            spacer(line)
+            let item = text_button(line, ui.queue, "Transferir", "device:$i", "soft")
+            Gtk.sensitive(item, flag(!device.unavailable))
+        }
+    }
+    let _ = action_button(ui.page, ui.queue, "folder-music", "Ouvir arquivos locais", "page:local", "soft")
+}
+
+priv fn settings_page(mut app: App) needs { Gtk } {
+    let ui = app.ui
+    appearance_page(mut app)
+    let _ = action_button(ui.page, ui.queue, "document-properties", "Gerenciar temas CSS", "page:themes", "soft")
+    let settings = col(ui.page, 8, "card")
+    let _ = label(settings, "Reprodução e conta", "subhead")
+    nav(settings, ui, "avatar-default", "Conta do Spotify", "page:account", false)
+    nav(settings, ui, "audio-headphones", "Dispositivos e Soloist", "page:devices", false)
+    nav(settings, ui, "preferences-system", "Equalizador local", "page:equalizer", false)
+    nav(settings, ui, "alarm", "Temporizador", "page:timer", app.sleep_at != 0 || app.sleep_track)
+    nav(settings, ui, "view-restore", "Abrir miniplayer", "mini", false)
+    nav(settings, ui, "view-fullscreen", "Tela cheia", "fullscreen", false)
+    let _ = label(ui.page, "Atalhos", "subhead")
+    paragraph(ui.page, "Espaço  ·  tocar ou pausar       Ctrl+K  ·  buscar       Ctrl+N  ·  nova playlist\nCtrl+← / →  ·  faixas       Ctrl+↑ / ↓  ·  volume       Ctrl+M  ·  silenciar\nCtrl+S  ·  aleatório       Ctrl+R  ·  repetir       F11  ·  tela cheia", "muted")
+}
+
+priv fn equalizer_page(mut app: App) needs { Gtk } {
+    let ui = app.ui
+    paragraph(ui.page, "Ajuste o áudio dos seus arquivos locais. Os ganhos vão de −12 a +12 dB.", "muted")
+    let bands = row(ui.page, 4, "card")
+    Gtk.homogeneous(bands, 1)
+    let labels = ["31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
+    for i in 0..10 {
+        let column = col(bands, 8, "")
+        let slider = Gtk.slider(1, -12.0, 12.0, 1.0)
+        Gtk.request(slider, 20, 186)
+        Gtk.invert(slider, 1)
+        Gtk.set_value(slider, app.session.preferences.equalizer[i].to_f64())
+        listen(slider, ui.queue, c"value-changed", "gain:$i")
+        Gtk.append(column, slider)
+        let name = label(column, labels[i], "detail")
+        Gtk.xalign(name, 0.5)
+        app.ui.gains[i] = slider
+    }
+    let actions = row(ui.page, 8, "")
+    let _ = text_button(actions, ui.queue, "Plano", "eq:flat", "soft")
+    let _ = text_button(actions, ui.queue, "Graves", "eq:bass", "soft")
+    let _ = text_button(actions, ui.queue, "Voz", "eq:voice", "soft")
+    let _ = text_button(actions, ui.queue, "Brilho", "eq:bright", "soft")
+    let normal = text_button(ui.page, ui.queue, if app.session.preferences.normalize { "Normalização ativada" } else { "Ativar normalização" }, "normalize", "soft")
+    mark(normal, c"active", app.session.preferences.normalize)
+}
+
+priv fn timer_page(app: App) needs { Gtk } {
+    let ui = app.ui
+    let panel = col(ui.page, 14, "card")
+    let now = clock_ms()
+    let text = if app.sleep_track { "Pausar ao fim da faixa" } else if app.sleep_at > now {
+        "Pausa em ${(app.sleep_at - now + 59999) / 60000} min"
+    } else { "Quando pausar a reprodução?" }
+    let _ = label(panel, text, "subhead")
+    let times = row(panel, 7, "")
+    for minutes in [5u64, 10, 15, 30, 45, 60] {
+        let _ = text_button(times, ui.queue, "$minutes min", "timer:$minutes", "soft")
+    }
+    let _ = text_button(panel, ui.queue, "Ao fim da faixa", "timer:track", "soft")
+    if app.sleep_at > 0 || app.sleep_track {
+        let _ = text_button(panel, ui.queue, "Cancelar temporizador", "timer:off", "soft danger")
+    }
+}

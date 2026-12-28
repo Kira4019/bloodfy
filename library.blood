@@ -1,0 +1,119 @@
+namespace bloodfy
+
+// All TagLib work runs on a single scanner. The C API uses a shared string pool.
+shareable extern service Tags {
+    fn open(path: std.ffi.CStr) -> u64 = "taglib_file_new"
+    fn close(handle: u64) = "taglib_file_free"
+    fn valid(handle: u64) -> i32 = "taglib_file_is_valid"
+    fn tag(handle: u64) -> u64 = "taglib_file_tag"
+    fn title(tag: u64) -> Option<str> = "taglib_tag_title"
+    fn artist(tag: u64) -> Option<str> = "taglib_tag_artist"
+    fn album(tag: u64) -> Option<str> = "taglib_tag_album"
+    fn release() = "taglib_tag_free_strings"
+    fn properties(handle: u64) -> u64 = "taglib_file_audioproperties"
+    fn length(properties: u64) -> i32 = "taglib_audioproperties_length"
+    fn property(handle: u64, key: std.ffi.CStr) -> u64 = "taglib_property_get"
+    fn free_property(values: u64) = "taglib_property_free"
+}
+
+priv fn supported_file(path: str) -> bool {
+    match std.text.lower(std.path.extension(path) ?? "") {
+        "mp3" | "m4a" | "aac" | "flac" | "wav" | "ogg" | "oga" | "opus" | "aif" | "aiff" | "wma" | "alac" | "m4b" => true,
+        _ => false,
+    }
+}
+
+priv fn file_metadata(path: str, cover: str) -> Track needs { Tags } {
+    let name = std.path.file_name(path) ?? path.clone()
+    let ext = std.path.extension(name) ?? ""
+    let title = if name.len() > ext.len() + 1 { name[0..name.len() - ext.len() - 1].clone() } else { name.clone() }
+    let item = Track { uri: path.clone(), title, cover: cover.clone() }
+    provide { std.mem.Arena } {
+        let filename = std.ffi.CStr.from_str(path) ?? c""
+        let handle = Tags.open(filename)
+        if handle == 0 { return item }
+        defer Tags.close(handle)
+        if Tags.valid(handle) == 0 { return item }
+        let tag = Tags.tag(handle)
+        if tag != 0 {
+            defer Tags.release()
+            let tagged = (Tags.title(tag) ?? "").trim()
+            if !tagged.is_empty() { item.title = tagged }
+            item.artist = (Tags.artist(tag) ?? "").trim()
+            item.album = (Tags.album(tag) ?? "").trim()
+        }
+        let props = Tags.properties(handle)
+        if props != 0 {
+            item.duration = std.num.max(0, Tags.length(props)).to_u64() * 1000
+        }
+    }
+    item
+}
+
+priv fn lyrics_tag(handle: u64, key: std.ffi.CStr) -> str needs { Tags, std.Unsafe } {
+    let values = Tags.property(handle, key)
+    if values == 0 { return "" }
+    defer Tags.free_property(values)
+    let list = std.ffi.Ptr.from_raw<u64>(values)
+    for index in 0..16 {
+        let address = list.read_at(index)
+        if address == 0 { break }
+        let bytes = std.bytes.Bytes.new()
+        let value = std.ffi.Ptr.from_raw<u8>(address)
+        for i in 0..524289 {
+            let byte = value.read_at(i)
+            if byte == 0 { break }
+            bytes.push_byte(byte)
+        }
+        if bytes.len() == 0 || bytes.len() > 524288 { continue }
+        let text = (bytes.to_str() ?? "").trim()
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+priv fn embedded_lyrics(path: str) -> str needs { Tags, std.Unsafe } {
+    provide { std.mem.Arena } {
+        let filename = std.ffi.CStr.from_str(path) ?? c""
+        let handle = Tags.open(filename)
+        if handle == 0 { return "" }
+        defer Tags.close(handle)
+        if Tags.valid(handle) == 0 { return "" }
+        for key in [c"LYRICS", c"UNSYNCEDLYRICS", c"UNSYNCED LYRICS"] {
+            let text = lyrics_tag(handle, key)
+            if !text.is_empty() { return text }
+        }
+    }
+    ""
+}
+
+priv fn scan_folder(folder: str) -> Vec<Track> needs { Tags, std.sys.Fs } {
+    let pending: Vec<str> = [folder.clone()]
+    let tracks: Vec<Track> = []
+    while !pending.is_empty() {
+        let directory = pending.pop() ?? ""
+        let entries = std.sys.Fs.list(directory) ?? []
+        let cover = ""
+        for entry in entries {
+            if entry.kind != .File { continue }
+            match std.text.lower(entry.name) {
+                "cover.jpg" | "folder.jpg" | "front.jpg" | "cover.png" | "folder.png" | "cover.webp" => {
+                    cover = std.path.join(directory, entry.name)
+                    break
+                },
+                _ => {},
+            }
+        }
+        for entry in entries {
+            if entry.hidden || entry.name.starts_with(".") { continue }
+            let path = std.path.join(directory, entry.name)
+            if entry.kind == .Dir {
+                pending.push(path)
+            } else if entry.kind == .File && supported_file(path) {
+                tracks.push(file_metadata(path, cover))
+            }
+        }
+    }
+    tracks.sort_by_key { item => std.text.lower(item.title) }
+    tracks
+}

@@ -1,0 +1,168 @@
+namespace bloodfy
+
+// GIO delivers these callbacks on the thread driving the default GTK context.
+extern service DBus {
+    fn session(bus: i32, cancel: u64, error: u64) -> u64 = "g_bus_get_sync"
+    fn own(bus: u64, name: std.ffi.CStr, flags: u32, acquired: u64, lost: u64, context: u64, destroy: u64) -> u32 = "g_bus_own_name_on_connection"
+    fn unown(owner: u32) = "g_bus_unown_name"
+    fn node(xml: std.ffi.CStr, error: u64) -> u64 = "g_dbus_node_info_new_for_xml"
+    fn info(node: u64, name: std.ffi.CStr) -> u64 = "g_dbus_node_info_lookup_interface"
+    fn free_node(node: u64) = "g_dbus_node_info_unref"
+    fn register(bus: u64, path: std.ffi.CStr, info: u64, @ptr table: [u64], context: u64, destroy: u64, error: u64) -> u32 = "g_dbus_connection_register_object"
+    fn unregister(bus: u64, id: u32) -> i32 = "g_dbus_connection_unregister_object"
+    fn emit(bus: u64, destination: u64, path: std.ffi.CStr, interface: std.ffi.CStr, name: std.ffi.CStr, params: u64, error: u64) -> i32 = "g_dbus_connection_emit_signal"
+    fn call(bus: u64, target: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, name: std.ffi.CStr, params: u64, reply_type: u64, flags: i32, timeout: i32, cancel: u64, error: u64) -> u64 = "g_dbus_connection_call_sync"
+    fn call_async(bus: u64, target: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, name: std.ffi.CStr, params: u64, reply_type: u64, flags: i32, timeout: i32, cancel: u64, callback: u64, data: u64) = "g_dbus_connection_call"
+    fn uint32(value: u32) -> u64 = "g_variant_new_uint32"
+    fn int32(value: i32) -> u64 = "g_variant_new_int32"
+    fn done(invocation: u64, params: u64) = "g_dbus_method_invocation_return_value"
+    fn reject(invocation: u64, name: std.ffi.CStr, message: std.ffi.CStr) = "g_dbus_method_invocation_return_dbus_error"
+    fn tuple(children: [u64]) -> u64 = "g_variant_new_tuple"
+    fn strings(strings: [u64]) -> u64 = "g_variant_new_strv"
+    fn string(value: std.ffi.CStr) -> u64 = "g_variant_new_string"
+    fn path(value: std.ffi.CStr) -> u64 = "g_variant_new_object_path"
+    fn decimal(value: f64) -> u64 = "g_variant_new_double"
+    fn integer(value: i64) -> u64 = "g_variant_new_int64"
+    fn boolean(value: i32) -> u64 = "g_variant_new_boolean"
+    fn dictionary(initial: u64) -> u64 = "g_variant_dict_new"
+    fn insert(dict: u64, key: std.ffi.CStr, value: u64) = "g_variant_dict_insert_value"
+    fn finish(dict: u64) -> u64 = "g_variant_dict_end"
+    fn release(dict: u64) = "g_variant_dict_unref"
+    fn child(tuple: u64, index: u64) -> u64 = "g_variant_get_child_value"
+    fn type_is(value: u64, expected: std.ffi.CStr) -> i32 = "g_variant_is_of_type"
+    fn read_text(value: u64, length: u64) -> Option<str> = "g_variant_get_string"
+    fn read_number(value: u64) -> i64 = "g_variant_get_int64"
+    fn read_decimal(value: u64) -> f64 = "g_variant_get_double"
+    fn read_switch(value: u64) -> i32 = "g_variant_get_boolean"
+    fn drop_value(value: u64) = "g_variant_unref"
+    @c_symbol("bf_method") fn method_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, std.ffi.CStr, u64, u64, u64) -> ()>
+    @c_symbol("bf_get") fn read_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, std.ffi.CStr, u64, u64) -> u64>
+    @c_symbol("bf_set") fn write_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, std.ffi.CStr, u64, u64, u64) -> i32>
+}
+
+@derive(Copy)
+priv struct Mpris {
+    connection: u64 = 0
+    owner: u32 = 0
+    root: u32 = 0
+    player: u32 = 0
+    cli: u32 = 0
+}
+
+priv fn bus_path() -> std.ffi.CStr { c"/org/mpris/MediaPlayer2" }
+priv fn bus_name() -> std.ffi.CStr { c"org.mpris.MediaPlayer2.bloodfy" }
+priv fn player_interface() -> std.ffi.CStr { c"org.mpris.MediaPlayer2.Player" }
+priv fn app_interface() -> std.ffi.CStr { c"org.bloodfy.Control" }
+
+priv fn introspection() -> str {
+    let xml = "<node><interface name='org.mpris.MediaPlayer2'>"
+    xml.push("<method name='Raise'/><method name='Quit'/>")
+    for key in ["CanQuit", "CanRaise", "CanSetFullscreen", "HasTrackList"] {
+        xml.push("<property type='b' name='$key' access='read'/>")
+    }
+    xml.push("<property type='b' name='Fullscreen' access='readwrite'/>")
+    xml.push("<property type='s' name='Identity' access='read'/><property type='s' name='DesktopEntry' access='read'/>")
+    xml.push("<property type='as' name='SupportedUriSchemes' access='read'/><property type='as' name='SupportedMimeTypes' access='read'/>")
+    xml.push("</interface><interface name='org.mpris.MediaPlayer2.Player'>")
+    for name in ["Next", "Previous", "Play", "Pause", "PlayPause", "Stop"] { xml.push("<method name='$name'/>") }
+    xml.push("<method name='Seek'><arg type='x' direction='in'/></method>")
+    xml.push("<method name='SetPosition'><arg type='o' direction='in'/><arg type='x' direction='in'/></method>")
+    xml.push("<method name='OpenUri'><arg type='s' direction='in'/></method>")
+    xml.push("<signal name='Seeked'><arg type='x'/></signal>")
+    xml.push("<property type='s' name='PlaybackStatus' access='read'/><property type='s' name='LoopStatus' access='readwrite'/>")
+    xml.push("<property type='a{sv}' name='Metadata' access='read'/><property type='x' name='Position' access='read'/>")
+    xml.push("<property type='d' name='Volume' access='readwrite'/><property type='b' name='Shuffle' access='readwrite'/>")
+    xml.push("<property type='d' name='Rate' access='readwrite'/>")
+    for key in ["MaximumRate", "MinimumRate"] { xml.push("<property type='d' name='$key' access='read'/>") }
+    for key in ["CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek", "CanControl"] {
+        xml.push("<property type='b' name='$key' access='read'/>")
+    }
+    xml.push("</interface><interface name='org.bloodfy.Control'>")
+    xml.push("<method name='Command'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>")
+    xml.push("</interface></node>")
+    xml
+}
+
+priv fn dbus_text(value: str) -> u64 needs { DBus } {
+    provide { std.mem.Arena } {
+        DBus.string(std.ffi.CStr.from_str(value) ?? c"")
+    }
+}
+
+priv fn dbus_tuple(value: u64) -> u64 needs { DBus } {
+    let params: [u64; 1] = [value]
+    DBus.tuple(params)
+}
+
+priv fn arg_string(params: u64, index: u64) -> str needs { DBus } {
+    let child = DBus.child(params, index)
+    defer DBus.drop_value(child)
+    DBus.read_text(child, 0) ?? ""
+}
+
+priv fn arg_i64(params: u64, index: u64) -> i64 needs { DBus } {
+    let child = DBus.child(params, index)
+    defer DBus.drop_value(child)
+    DBus.read_number(child)
+}
+
+priv fn data_handle(window: u64) -> u64 needs { Gtk } {
+    std.num.parse_u64(Gtk.data(window, c"command_queue") ?? "") ?? 0
+}
+
+priv fn register_mpris(ui: Ui) -> Mpris needs { DBus, Gtk, Platform } {
+    let connection = DBus.session(2, 0, 0)
+    if connection == 0 { return Mpris {} }
+    let node = provide { std.mem.Arena } { DBus.node(std.ffi.CStr.from_str(introspection()) ?? c"", 0) }
+    if node == 0 {
+        Platform.unref(connection)
+        return Mpris {}
+    }
+    defer DBus.free_node(node)
+    set_data(ui.window, c"command_queue", "${ui.queue}")
+    let table: [u64; 11] = [
+        DBus.method_fn().raw(), DBus.read_fn().raw(), DBus.write_fn().raw(),
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let root = DBus.register(connection, bus_path(), DBus.info(node, c"org.mpris.MediaPlayer2"), table, ui.window, 0, 0)
+    let player = DBus.register(connection, bus_path(), DBus.info(node, player_interface()), table, ui.window, 0, 0)
+    let cli = DBus.register(connection, bus_path(), DBus.info(node, app_interface()), table, ui.window, 0, 0)
+    let owner = DBus.own(connection, bus_name(), 4, 0, 0, 0, 0)
+    Mpris { connection, owner, root, player, cli }
+}
+
+priv fn unregister_mpris(service: Mpris) needs { DBus, Platform } {
+    if service.connection == 0 { return }
+    if service.owner != 0 { DBus.unown(service.owner) }
+    for id in [service.root, service.player, service.cli] {
+        if id != 0 { let _ = DBus.unregister(service.connection, id) }
+    }
+    Platform.unref(service.connection)
+}
+
+priv fn cli_call(command: str) -> Option<str> needs { DBus, Platform } {
+    let connection = DBus.session(2, 0, 0)
+    if connection == 0 { return .None }
+    defer Platform.unref(connection)
+    let response = DBus.call(connection, bus_name(), bus_path(), app_interface(), c"Command",
+        dbus_tuple(dbus_text(command)), 0, 1, 3500, 0, 0)
+    if response == 0 { return .None }
+    defer DBus.drop_value(response)
+    if DBus.type_is(response, c"(s)") == 0 { return .None }
+    .Some(arg_string(response, 0))
+}
+
+
+priv fn desktop_notice(connection: u64, message: str) needs { DBus } {
+    if connection == 0 { return }
+    let actions: [u64; 0] = []
+    let dict = DBus.dictionary(0)
+    let hints = DBus.finish(dict)
+    DBus.release(dict)
+    let params: [u64; 8] = [
+        dbus_text("Bloodfy"), DBus.uint32(0), dbus_text("audio-x-generic"),
+        dbus_text(message), dbus_text(""), DBus.strings(actions), hints, DBus.int32(-1)
+    ]
+    DBus.call_async(connection, c"org.freedesktop.Notifications", c"/org/freedesktop/Notifications",
+        c"org.freedesktop.Notifications", c"Notify", DBus.tuple(params), 0, 0, 2000, 0, 0, 0)
+}

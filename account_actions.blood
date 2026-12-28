@@ -1,0 +1,211 @@
+namespace bloodfy
+
+priv fn load_account(bus: Bus) {
+    let _ = bus.api.send(Job { kind: "my_lists", path: "/me/playlists?limit=50" })
+    let _ = bus.api.send(Job { kind: "home", path: "/me/player/recently-played?limit=20" })
+    let _ = bus.api.send(Job { kind: "devices", path: "/me/player/devices" })
+}
+
+priv fn launch_solo(mut app: App, bus: Bus, key: str) {
+    let prefs = app.session.preferences.clone()
+    let kind = if key.is_empty() { "solo_start" } else { "solo_setup" }
+    let volume = if prefs.muted { 0 } else { prefs.volume }
+    let normalize = if prefs.normalize { "normalize" } else { "" }
+    let _ = bus.solo.send(Job { kind, key: normalize, path: "$volume", body: key.clone() })
+    app.solo_status = "starting"
+    app.solo_pending = true
+    app.last_solo = clock_ms()
+    if app.route.page == "devices" { app.redraw = true }
+}
+
+priv fn scan(mut app: App, bus: Bus, path: str, folder: bool) {
+    if !path.starts_with("/") { return }
+    app.scanning += 1
+    let _ = bus.disk.send(Job { kind: if folder { "folder" } else { "file" }, path: path.clone() })
+    if app.route.page != "local" { to_page(mut app, bus, "local") }
+    app.redraw = true
+}
+
+priv fn do_search(mut app: App, bus: Bus, input: str) needs { Audio } {
+    let query = input.trim()
+    if query.is_empty() {
+        notify(mut app, "Digite um nome ou cole um link do Spotify.")
+        return
+    }
+    let uri = spotify_uri(query)
+    if !uri.is_empty() {
+        let kind = item_kind(uri)
+        let item = Track { uri: uri.clone(), title: "Spotify", kind: kind.clone() }
+        if !app.online || kind == "track" || kind == "episode" {
+            stream_track(mut app, bus, item)
+        } else {
+            navigate(mut app, bus, Route { page: "detail", value: uri, parent: item, title: "Spotify" })
+        }
+        return
+    }
+    if query.starts_with("spotify:") || query.starts_with("https://") {
+        notify(mut app, "Esse link do Spotify está incompleto ou é incompatível.")
+        return
+    }
+    let category = if app.online { "track" } else { "local" }
+    navigate(mut app, bus, Route { page: "search", value: query, category })
+}
+
+priv fn open_item(mut app: App, bus: Bus, item: Track) {
+    let uri = spotify_uri(item.uri)
+    if uri.is_empty() { return }
+    navigate(mut app, bus, Route { page: "detail", value: uri, title: title_of(item), parent: item.clone() })
+}
+
+priv fn queue_request(mut app: App, bus: Bus) {
+    app.last_queue = clock_ms()
+    if app.source == .Soloist {
+        let _ = bus.solo.send(Job { kind: "solo_queue", ticket: app.play_ticket })
+    } else if app.source == .Connect {
+        let _ = bus.api.send(Job { kind: "web_queue", path: "/me/player/queue", ticket: app.play_ticket })
+    }
+}
+
+priv fn leave_remote(mut app: App) {
+    app.play_ticket += 1
+    app.device = ""
+    app.device_name = ""
+    app.source = .Local
+    app.external_queue.clear()
+    app.player = Playback { track: app.session.queue.current.clone(), position: app.session.queue.position }
+    refresh_all(mut app)
+}
+
+priv fn account_action(mut app: App, bus: Bus, op: str, index: u64) needs { Gtk, Audio } {
+    let ui = app.ui
+    match op {
+        "dashboard" | "solo-dashboard" => {
+            let url = if op == "dashboard" { "https://developer.spotify.com/dashboard" }
+                else { "https://developer.spotify.com/dashboard/soloist" }
+            let _ = bus.disk.send(Job { kind: "browser", path: url })
+        },
+        "copy-redirect" => {
+            copy_text(redirect_uri())
+            notify(mut app, "Endereço de retorno copiado.")
+        },
+        "login" if ui.detail != 0 && !app.logging_in => {
+            let client = (Gtk.text(ui.detail) ?? "").trim()
+            if !is_id(client, 32) {
+                notify(mut app, "Digite um Client ID válido de 32 caracteres.")
+                return
+            }
+            app.logging_in = true
+            bus.cancel.store(false, .Release)
+            let _ = bus.api.send(Job { kind: "login", key: client })
+            app.redraw = true
+        },
+        "cancel-login" => {
+            bus.cancel.store(true, .Release)
+            notify(mut app, "Cancelando a autorização…")
+        },
+        "logout" => {
+            app.online = false
+            app.user = ""
+            app.playlists.clear()
+            app.home.clear()
+            app.membership = Map.new()
+            app.last_membership = ""
+            app.devices.clear()
+            app.back.clear()
+            app.forward.clear()
+            if app.source == .Connect { leave_remote(mut app) }
+            app.session.preferences.client_id = ""
+            app.save_session = true
+            let _ = bus.api.send(Job { kind: "logout" })
+            switch_page(mut app, bus, Route {})
+        },
+        "solo-setup" if ui.key != 0 => {
+            let key = (Gtk.text(ui.key) ?? "").trim()
+            if !valid_key(key) {
+                notify(mut app, "Confira a chave do Soloist.")
+                return
+            }
+            write_entry(ui.key, "")
+            launch_solo(mut app, bus, key)
+        },
+        "solo-start" => { launch_solo(mut app, bus, "") },
+        "solo-install" => {
+            app.solo_status = "installing"
+            let _ = bus.solo.send(Job { kind: "solo_install" })
+            app.redraw = true
+        },
+        "solo-stop" => {
+            if app.source == .Soloist { leave_remote(mut app) }
+            app.session.preferences.soloist = false
+            app.save_session = true
+            app.solo_status = "off"
+            let _ = bus.solo.send(Job { kind: "solo_stop" })
+            app.redraw = true
+        },
+        "solo-activate" => {
+            app.device = ""
+            if use_streaming(mut app, bus) {
+                remote_command(mut app, bus, "activate", "")
+                notify(mut app, "Ativando Bloodfy no Spotify Connect…")
+            }
+        },
+        "device" if index < app.devices.len() => {
+            let selected = app.devices[index].clone()
+            if selected.unavailable { return }
+            let mut_job = web_control("transfer", "", selected.uri)
+            let _ = bus.api.send(mut_job)
+            notify(mut app, "Transferindo para ${selected.title}…")
+        },
+        "refresh-devices" => {
+            let _ = bus.api.send(Job { kind: "devices", path: "/me/player/devices" })
+        },
+        _ => {},
+    }
+}
+
+priv fn observe_remote(mut app: App, bus: Bus, move player: Playback) needs { Audio, std.Unsafe, std.sys.Fs } {
+    if app.source == .Local || !player.active { return }
+    if app.source == .Connect && player.device != app.device { return }
+    if clock_ms() < app.last_change + 850 { return }
+    let changed = app.player.track.uri != player.track.uri
+    let was_playing = app.player.playing
+    let was_current = !app.player.track.uri.is_empty()
+    let before = app.session.preferences.clone()
+    app.player = player
+    app.position_at = clock_ms()
+    if app.volume_at == 0 {
+        let volume = std.num.min(100, app.player.volume)
+        if volume > 0 { app.session.preferences.volume = volume }
+        app.session.preferences.muted = volume == 0
+    }
+    app.session.preferences.repeat = app.player.repeat.clone()
+    app.session.preferences.shuffle = app.player.shuffle
+    if changed || was_playing != app.player.playing || before.volume != app.session.preferences.volume ||
+        before.muted != app.session.preferences.muted || before.shuffle != app.player.shuffle || before.repeat != app.player.repeat {
+        app.redraw_deck = true
+    }
+    if changed {
+        if app.sleep_track && was_current {
+            app.sleep_track = false
+            pause_or_resume(mut app, bus, false)
+        }
+        if app.drawer { queue_request(mut app, bus) }
+        if app.route.page == "now" || app.route.page == "lyrics" || !app.rows.is_empty() { app.redraw = true }
+        app.redraw_queue = true
+    }
+}
+
+priv fn poll_streaming(mut app: App, bus: Bus, now: u64) {
+    let interval: u64 = if app.source == .Soloist || app.solo_status != "ready" { 2200 } else { 9500 }
+    if app.session.preferences.soloist && !app.solo_pending && now > app.last_solo + interval {
+        app.solo_pending = true
+        app.last_solo = now
+        let _ = bus.solo.send(Job { kind: "solo_now", ticket: app.play_ticket })
+    }
+    if app.source == .Connect && app.online && !app.web_pending && now > app.last_remote + 5500 {
+        app.web_pending = true
+        app.last_remote = now
+        let _ = bus.api.send(Job { kind: "web_now", path: "/me/player?additional_types=track,episode", ticket: app.play_ticket })
+    }
+    if app.drawer && app.source != .Local && now > app.last_queue + 20000 { queue_request(mut app, bus) }
+}

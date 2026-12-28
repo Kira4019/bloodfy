@@ -1,0 +1,136 @@
+namespace bloodfy
+
+shareable extern service Loopback {
+    fn address(address: std.ffi.CStr, port: u16) -> u64 = "g_inet_socket_address_new_from_string"
+    fn socket(family: i32, kind: i32, protocol: i32, error: u64) -> u64 = "g_socket_new"
+    fn bind(socket: u64, address: u64, reuse: i32, error: u64) -> i32 = "g_socket_bind"
+    fn listen(socket: u64, error: u64) -> i32 = "g_socket_listen"
+    fn blocking(socket: u64, enabled: i32) = "g_socket_set_blocking"
+    fn accept(socket: u64, cancel: u64, error: u64) -> u64 = "g_socket_accept"
+    fn receive(socket: u64, mut data: [u8], cancel: u64, error: u64) -> i64 = "g_socket_receive"
+    fn send(socket: u64, data: [u8], cancel: u64, error: u64) -> i64 = "g_socket_send"
+}
+
+priv fn redirect_uri() -> str { "http://127.0.0.1:8989/login" }
+
+priv fn consent_url(client: str, state: str, challenge: str) -> str {
+    let scopes = std.text.join([
+        "user-read-private", "user-library-read", "user-library-modify", "user-top-read",
+        "user-follow-read", "user-follow-modify", "user-read-recently-played",
+        "playlist-read-private", "playlist-read-collaborative", "playlist-modify-private",
+        "playlist-modify-public", "user-read-playback-state", "user-modify-playback-state",
+        "user-read-currently-playing",
+    ], " ")
+    let url = "https://accounts.spotify.com/authorize?response_type=code&client_id=$client"
+    url.push("&redirect_uri=${url_encode(redirect_uri())}&scope=${url_encode(scopes)}")
+    url.push("&state=$state&code_challenge_method=S256&code_challenge=$challenge")
+    url
+}
+
+priv fn auth_listener() -> u64 needs { Loopback, Platform } {
+    let address = Loopback.address(c"127.0.0.1", 8989)
+    if address == 0 { return 0 }
+    defer Platform.unref(address)
+    let listener = Loopback.socket(2, 1, 0, 0)
+    if listener == 0 { return 0 }
+    Loopback.blocking(listener, 0)
+    if Loopback.bind(listener, address, 1, 0) == 0 || Loopback.listen(listener, 0) == 0 {
+        Platform.unref(listener)
+        return 0
+    }
+    listener
+}
+
+priv fn login_code(request: str, expected: str) -> Option<str> {
+    let lines = request.split("\r\n")
+    let request_line = (lines.get(0) ?? "").split(" ")
+    if request_line.len() != 3 || request_line[0] != "GET" || !request_line[1].starts_with("/login?") {
+        return .None
+    }
+    let host = false
+    for line in lines {
+        if std.text.lower(line.trim()) == "host: 127.0.0.1:8989" { host = true }
+    }
+    if !host || expected.is_empty() { return .None }
+    let target = request_line[1].clone()
+    let state = ""
+    let code = ""
+    let denied = false
+    let query = target[7..target.len()].clone()
+    for pair in query.split("&") {
+        let field = std.text.split_once(pair, "=") catch { std.NotFound { .. } => { continue } }
+        match field.before {
+            "state" => {
+                if !state.is_empty() { return .None }
+                state = uri_decode(field.after)
+            },
+            "code" => {
+                if !code.is_empty() { return .None }
+                code = uri_decode(field.after)
+            },
+            "error" => { denied = true },
+            _ => {},
+        }
+    }
+    if state != expected { return .None }
+    if denied { return .Some("") }
+    if code.is_empty() { return .None }
+    .Some(code)
+}
+
+priv fn read_callback(socket: u64, expected: str, cancel: std.sync.Atomic<bool>) -> Option<str> needs { Loopback, Platform } {
+    defer Platform.unref(socket)
+    Loopback.blocking(socket, 0)
+    let until = clock_ms() + 2000
+    let buffer: [u8; 4096] = [0; 4096]
+    let data = std.bytes.Bytes.new()
+    let result: Option<str> = .None
+    while clock_ms() < until && data.len() < 16384 && !cancel.load(.Acquire) {
+        let bytes = Loopback.receive(socket, mut buffer, 0, 0)
+        if bytes < 0 {
+            Platform.sleep(20000)
+            continue
+        }
+        if bytes == 0 { break }
+        data.push_bytes(buffer[0..bytes.to_u64()])
+        let text = data.to_str() ?? ""
+        if text.contains("\r\n\r\n") {
+            result = login_code(text, expected)
+            break
+        }
+    }
+    let message = if result.is_some() { "Volte ao Bloodfy para continuar." } else { "Pedido de acesso inválido." }
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n$message"
+    let _ = Loopback.send(socket, response, 0, 0)
+    result
+}
+
+priv fn sign_in(mut account: Account, client: str, cancel: std.sync.Atomic<bool>) -> str
+    needs { Loopback, Platform, std.sys.Process, std.sys.Random } {
+    if !is_id(client, 32) { return "Digite os 32 caracteres do Client ID." }
+    let verifier = std.enc.base64_str((std.sys.Random.bytes(48) ?? []).view_of(), .UrlNoPad)
+    let state = std.enc.base64_str((std.sys.Random.bytes(24) ?? []).view_of(), .UrlNoPad)
+    if verifier.len() != 64 || state.len() != 32 { return "Falha ao iniciar uma autorização segura." }
+    let listener = auth_listener()
+    if listener == 0 { return "A porta local 8989 está ocupada. Feche outro login em andamento e tente de novo." }
+    defer Platform.unref(listener)
+    let url = consent_url(client, state, digest(verifier))
+    if command_output("xdg-open", [url], 10000).is_none() { return "Não foi possível abrir o navegador." }
+    let deadline = clock_ms() + 180000
+    while clock_ms() < deadline {
+        if cancel.load(.Acquire) { return "Login cancelado." }
+        let socket = Loopback.accept(listener, 0, 0)
+        if socket == 0 {
+            Platform.sleep(50000)
+            continue
+        }
+        let .Some(code) = read_callback(socket, state, cancel) else { continue }
+        if code.is_empty() || cancel.load(.Acquire) { return "Login cancelado." }
+        let payload = "grant_type=authorization_code&code=${url_encode(code)}&redirect_uri=${url_encode(redirect_uri())}&client_id=$client&code_verifier=$verifier"
+        let next = Account { client: client.clone() }
+        let error = grant(mut next, payload)
+        if error.is_empty() { account = next }
+        return error
+    }
+    "O prazo de login terminou. Tente novamente."
+}

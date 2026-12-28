@@ -1,0 +1,158 @@
+namespace bloodfy
+
+priv struct HttpResponse {
+    status: u64 = 0
+    body: str = ""
+    retry: u64 = 0
+}
+
+priv struct Account {
+    client: str = ""
+    access: str = ""
+    refresh: str = ""
+    expires: u64 = 0
+    cooldown: u64 = 0
+    saved: bool = false
+}
+
+priv fn url_encode(value: str) -> str {
+    let encoded = ""
+    std.enc.push_percent(mut encoded, value, .Component)
+    encoded
+}
+
+priv fn uri_decode(value: str) -> str {
+    let decoded = ""
+    std.enc.push_percent_decode(mut decoded, value) catch {
+        std.Malformed { .. } => { return "" },
+    }
+    decoded
+}
+
+priv fn safe_config(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+}
+
+// The two trusted origins are fixed. No redirects or curl configuration files
+// can forward the bearer token. Neither the URL nor credentials enter argv.
+priv fn spotify_request(method: str, endpoint: str, token: str, body: str) -> HttpResponse needs { std.sys.Process } {
+    let exchange = endpoint == "/api/token"
+    if !endpoint.starts_with("/") || endpoint.starts_with("//") { return HttpResponse {} }
+    let origin = if exchange { "https://accounts.spotify.com" } else { "https://api.spotify.com/v1" }
+    let config = "url = \"${safe_config(origin)}${safe_config(endpoint)}\"\n"
+    if !exchange {
+        if token.is_empty() || token.contains("\r") || token.contains("\n") { return HttpResponse {} }
+        config.push("header = \"Authorization: Bearer ${safe_config(token)}\"\n")
+    }
+    if !body.is_empty() {
+        let kind = if exchange { "application/x-www-form-urlencoded" } else { "application/json" }
+        config.push("header = \"Content-Type: $kind\"\n")
+        config.push("data-binary = \"${safe_config(body)}\"\n")
+    }
+    let args: Vec<str> = [
+        "-q", "--silent", "--proto", "=https", "--globoff", "--max-filesize", "16777216",
+        "--connect-timeout", "5", "--max-time", "16", "--request", method.clone(),
+        "--write-out", "\n%{http_code}:%header{retry-after}", "--config", "-",
+    ]
+    let .Some(output) = command_input("curl", args, config, 18000) else { return HttpResponse {} }
+    decode_http(output)
+}
+
+priv fn decode_http(output: str) -> HttpResponse {
+    let parts = std.text.rsplit_once(output, "\n") catch {
+        std.NotFound { .. } => { return HttpResponse {} },
+    }
+    let status = parts.after.split(":")
+    HttpResponse {
+        status: std.num.parse_u64(status.get(0) ?? "") ?? 0,
+        retry: std.num.parse_u64((status.get(1) ?? "").trim()) ?? 0,
+        body: parts.before,
+    }
+}
+
+priv fn access_error(response: HttpResponse) -> str {
+    match response.status {
+        0 => "Falha de conexão. Confira a rede e tente de novo.",
+        400 => "O Spotify recusou o pedido. Confira os dados da sua conta e o endereço de retorno.",
+        401 => "A sessão expirou. Entre novamente no Spotify.",
+        403 => "Sem permissão. Confira o acesso do aplicativo à conta e a disponibilidade deste recurso.",
+        404 => "Item ou dispositivo indisponível. Confira o dispositivo de reprodução.",
+        429 => "Limite do Spotify. Tente de novo em ${std.num.max(response.retry, 1)} s.",
+        code if code >= 200 && code < 300 => "",
+        code => "O Spotify retornou o erro $code.",
+    }
+}
+
+priv fn is_id(text: str, length: u64) -> bool {
+    if text.len() != length { return false }
+    for byte in text.chars() {
+        if !(byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn restore_account(client: str) -> Account needs { std.sys.Process } {
+    if !is_id(client, 32) { return Account {} }
+    let key = command_output("secret-tool", ["lookup", "application", "bloodfy", "client", client.clone()], 6000) ?? ""
+    Account { client: client.clone(), refresh: key.trim(), saved: !key.trim().is_empty() }
+}
+
+priv fn forget_account(mut account: Account) -> bool needs { std.sys.Process } {
+    let client = account.client.clone()
+    account = Account {}
+    if client.is_empty() { return true }
+    command_output("secret-tool", ["clear", "application", "bloodfy", "client", client.clone()], 6000).is_some()
+}
+
+priv fn apply_grant(mut account: Account, body: str) -> bool {
+    let json = std.json.Cursor.new(body)
+    let access = json.str_or("access_token", "") ?? ""
+    let refresh = json.str_or("refresh_token", "") ?? ""
+    let lifetime = std.num.min(json.u64_or("expires_in", 3600) ?? 3600, 86400)
+    if access.is_empty() || (refresh.is_empty() && account.refresh.is_empty()) { return false }
+    if !refresh.is_empty() { account.refresh = refresh }
+    account.access = access
+    account.expires = clock_ms() + std.num.max(lifetime, 60) * 1000 - 30000
+    true
+}
+
+priv fn grant(mut account: Account, data: str) -> str needs { std.sys.Process } {
+    let previous = account.refresh.clone()
+    let response = spotify_request("POST", "/api/token", "", data)
+    let error = access_error(response)
+    if !error.is_empty() { return error }
+    if !apply_grant(mut account, response.body) { return "Resposta de autorização incompleta." }
+    if previous != account.refresh || !account.saved {
+        account.saved = command_input("secret-tool", [
+            "store", "--label=Bloodfy · Spotify", "application", "bloodfy", "client", account.client.clone(),
+        ], account.refresh, 10000).is_some()
+    }
+    ""
+}
+
+priv fn refresh_account(mut account: Account) -> str needs { std.sys.Process } {
+    if account.refresh.is_empty() { return "Entre no Spotify para continuar." }
+    let data = "grant_type=refresh_token&refresh_token=${url_encode(account.refresh)}&client_id=${url_encode(account.client)}"
+    grant(mut account, data)
+}
+
+priv fn spotify_api(mut account: Account, method: str, path: str, body: str) -> HttpResponse needs { std.sys.Process } {
+    let now = clock_ms()
+    if account.cooldown > now {
+        return HttpResponse { status: 429, retry: (account.cooldown - now + 999) / 1000 }
+    }
+    if account.expires <= now || account.access.is_empty() {
+        if !refresh_account(mut account).is_empty() { return HttpResponse { status: 401 } }
+    }
+    let response = spotify_request(method, path, account.access, body)
+    if response.status == 401 && refresh_account(mut account).is_empty() {
+        response = spotify_request(method, path, account.access, body)
+    }
+    if response.status == 429 {
+        response.retry = std.num.clamp(response.retry, 1, 86400)
+        account.cooldown = clock_ms() + response.retry * 1000
+    }
+    response
+}

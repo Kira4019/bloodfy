@@ -1,0 +1,165 @@
+namespace bloodfy
+
+priv fn color_hex(text: str) -> str {
+    let color = std.text.lower(text.trim())
+    if color.len() != 7 || !color.starts_with("#") { return "" }
+    for i in 1..7 {
+        let b = color.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return "" }
+    }
+    color
+}
+
+priv fn appearance_value(prefs: Preferences, key: str) -> str {
+    match key {
+        "background" => prefs.background_hex.clone(),
+        "panel" => prefs.panel_hex.clone(),
+        "text" => prefs.text_hex.clone(),
+        "font" => "${prefs.font_px}",
+        "radius" => "${prefs.radius}",
+        "stroke" => "${prefs.stroke}",
+        "opacity" => "${panel_opacity(prefs)}",
+        "density" => "${prefs.density}",
+        "motion" => "${prefs.motion_ms}",
+        "strength" => "${prefs.motion_strength}",
+        _ => prefs.accent_hex.clone(),
+    }
+}
+
+priv fn appearance_page(mut app: App) needs { Gtk } {
+    let ui = app.ui
+    let prefs = app.session.preferences
+    let box = col(ui.page, 12, "card appearance")
+    let _ = label(box, "Tema e cores", "subhead")
+    let keys = ["obsidian", "ivory", "crimson", "aurora", "frost", "midnight", "monochrome", "adaptive"]
+    let names = ["Obsidian", "Ivory", "Crimson", "Aurora", "Frost", "Midnight", "Monochrome", "Adaptive"]
+    for group in 0..2 {
+        let choices = row(box, 4, "appearance-options")
+        for i in group * 4..group * 4 + 4 {
+            let item = text_button(choices, ui.queue, names[i], "appearance-theme:${keys[i]}", "soft small")
+            mark(item, c"active", theme_name(prefs.theme) == keys[i])
+        }
+    }
+    let fields = ["accent", "background", "panel", "text", "font", "radius", "stroke", "opacity", "density", "motion", "strength"]
+    let captions = ["Destaque", "Fundo", "Painéis", "Texto", "Fonte", "Cantos", "Bordas", "Opacidade", "Densidade", "Duração", "Intensidade"]
+    let first = row(box, 4, "appearance-options")
+    let second = row(box, 4, "appearance-options")
+    let third = row(box, 4, "appearance-options")
+    for i in 0..fields.len() {
+        let parent = if i < 4 { first } else if i < 8 { second } else { third }
+        let action = text_button(parent, ui.queue, captions[i], "appearance-select:${fields[i]}", "soft small")
+        mark(action, c"active", app.appearance_key == fields[i])
+    }
+    let hint = match app.appearance_key {
+        "font" => "Tamanho da fonte em px · 11 a 20",
+        "radius" => "Raio dos cantos em px · 0 a 24",
+        "stroke" => "Espessura das bordas em px · 0 a 3",
+        "opacity" => "Opacidade dos painéis em % · 55 a 100",
+        "density" => "Densidade · −2 a 2",
+        "motion" => "Animação em ms · 0 a 420",
+        "strength" => "Intensidade da transição · 0 a 100",
+        _ => "#RRGGBB · vazio usa a cor do tema",
+    }
+    let editor = row(box, 6, "")
+    app.ui.appearance_field = input(editor, ui.queue, hint, appearance_value(prefs, app.appearance_key), "")
+    Gtk.max_length(app.ui.appearance_field, 12)
+    listen(app.ui.appearance_field, ui.queue, c"changed", "appearance-preview")
+    let _ = text_button(editor, ui.queue, "Aplicar", "appearance-apply", "primary small")
+    let fonts = row(box, 4, "appearance-options")
+    for face in ["system", "serif", "mono"] {
+        let caption = match face { "serif" => "Serifada", "mono" => "Monoespaçada", _ => "Fonte do sistema" }
+        let button = text_button(fonts, ui.queue, caption, "appearance-font:$face", "soft small")
+        mark(button, c"active", prefs.font_face == face)
+    }
+    let _ = text_button(box, ui.queue, "Restaurar aparência", "appearance-reset", "soft small")
+}
+
+priv fn accept_appearance_value(mut prefs: Preferences, key: str, value: str) -> bool {
+    if key == "accent" || key == "background" || key == "panel" || key == "text" {
+        let color = color_hex(value)
+        if !value.is_empty() && color.is_empty() { return false }
+        match key {
+            "background" => { prefs.background_hex = color },
+            "panel" => { prefs.panel_hex = color },
+            "text" => { prefs.text_hex = color },
+            _ => { prefs.accent_hex = color; prefs.accent = "" },
+        }
+        return true
+    }
+    let .Some(number) = (try std.num.parse_i64(value)).ok() else { return false }
+    match key {
+        "font" if number >= 11 && number <= 20 => { prefs.font_px = number.to_u64() },
+        "radius" if number >= 0 && number <= 24 => { prefs.radius = number.to_u64() },
+        "stroke" if number >= 0 && number <= 3 => { prefs.stroke = number.to_u64() },
+        "opacity" if number >= 55 && number <= 100 => { prefs.opacity = number.to_u64() },
+        "density" if number >= -2 && number <= 2 => { prefs.density = number },
+        "motion" if number >= 0 && number <= 420 => { prefs.motion_ms = number.to_u64() },
+        "strength" if number >= 0 && number <= 100 => { prefs.motion_strength = number.to_u64() },
+        _ => { return false },
+    }
+    true
+}
+
+priv fn appearance_action(mut app: App, op: str, value: str) needs { Gtk } {
+    match op {
+        "appearance-select" => {
+            app.appearance_key = value.clone()
+            app.redraw = true
+            return
+        },
+        "appearance-theme" => {
+            app.session.preferences.theme = theme_name(value)
+            app.session.preferences.accent = ""
+        },
+        "appearance-font" => { app.session.preferences.font_face = value.clone() },
+        "appearance-apply" | "appearance-preview" => {
+            if app.ui.appearance_field == 0 { return }
+            let text = (Gtk.text(app.ui.appearance_field) ?? "").trim()
+            if op == "appearance-preview" && text.is_empty() { return }
+            if !accept_appearance_value(mut app.session.preferences, app.appearance_key, text) {
+                if op == "appearance-preview" { return }
+                notify(mut app, "Use o formato e os limites indicados no campo.")
+                return
+            }
+        },
+        "appearance-reset" | "appearance-recover" => {
+            let defaults = Preferences {}
+            app.session.preferences.theme = defaults.theme
+            app.session.preferences.accent = defaults.accent
+            app.session.preferences.accent_hex = ""
+            app.session.preferences.background_hex = ""
+            app.session.preferences.panel_hex = ""
+            app.session.preferences.text_hex = ""
+            app.session.preferences.font_face = defaults.font_face
+            app.session.preferences.font_px = defaults.font_px
+            app.session.preferences.radius = defaults.radius
+            app.session.preferences.stroke = defaults.stroke
+            app.session.preferences.opacity = defaults.opacity
+            app.session.preferences.density = defaults.density
+            app.session.preferences.motion_ms = defaults.motion_ms
+            app.session.preferences.motion_strength = defaults.motion_strength
+            app.session.preferences.css_enabled = false
+        },
+        _ => { return },
+    }
+    refresh_style(app)
+    if op == "appearance-preview" {
+        app.save_session = true
+        return
+    }
+    app.redraw = true
+    app.redraw_deck = true
+    app.save_session = true
+}
+
+test "appearance validates hexadecimal colors and numeric ranges" {
+    let prefs = Preferences {}
+    assert accept_appearance_value(mut prefs, "accent", "#ABCDEF")
+    assert prefs.accent_hex == "#abcdef"
+    assert !accept_appearance_value(mut prefs, "accent", "#ffffff;")
+    assert accept_appearance_value(mut prefs, "motion", "0")
+    assert prefs.motion_ms == 0
+    assert !accept_appearance_value(mut prefs, "opacity", "5")
+    assert accept_appearance_value(mut prefs, "density", "-2")
+    assert prefs.density == -2
+}

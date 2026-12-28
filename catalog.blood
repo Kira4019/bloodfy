@@ -1,0 +1,207 @@
+namespace bloodfy
+
+priv fn spotify_uri(input: str) -> str {
+    let text = input.trim()
+    let kind = ""
+    let id = ""
+    if text.starts_with("spotify:") {
+        let parts = text.split(":")
+        if parts.len() != 3 { return "" }
+        kind = parts[1].clone()
+        id = parts[2].clone()
+    } else if text.starts_with("https://open.spotify.com/") {
+        let stripped = text.split("?").get(0) ?? ""
+        let path = stripped.split("#").get(0) ?? ""
+        let parts = path.split("/")
+        let start: u64 = if (parts.get(3) ?? "").starts_with("intl-") { 4 } else { 3 }
+        if parts.len() != start + 2 { return "" }
+        kind = parts[start].clone()
+        id = parts[start + 1].clone()
+    }
+    if !is_id(id, 22) { return "" }
+    match kind {
+        "track" | "episode" | "album" | "artist" | "playlist" | "show" => "spotify:$kind:$id",
+        _ => "",
+    }
+}
+
+priv fn item_kind(uri: str) -> str {
+    spotify_uri(uri).split(":").get(1) ?? ""
+}
+
+priv fn spotify_link(uri: str) -> str {
+    let target = spotify_uri(uri).split(":")
+    if target.len() != 3 { return "" }
+    "https://open.spotify.com/${target[1]}/${target[2]}"
+}
+
+priv fn details_path(uri: str) -> str {
+    let parts = spotify_uri(uri).split(":")
+    if parts.len() != 3 { return "" }
+    let id = parts[2].clone()
+    match parts[1] {
+        "artist" => "/artists/$id/albums?limit=50",
+        "album" => "/albums/$id/tracks?limit=50",
+        "playlist" => "/playlists/$id/items?limit=50",
+        "show" => "/shows/$id/episodes?limit=50",
+        "episode" => "/episodes/$id",
+        "track" => "/tracks/$id",
+        _ => "",
+    }
+}
+
+priv fn catalog_path(page: str, query: str, category: str) -> str {
+    match page {
+        "search" => "/search?q=${url_encode(query)}&type=$category&limit=10",
+        "playlists" => "/me/playlists?limit=50",
+        "liked" => "/me/tracks?limit=50",
+        "albums" => "/me/albums?limit=50",
+        "artists" => "/me/following?type=artist&limit=50",
+        "shows" => "/me/shows?limit=50",
+        "episodes" => "/me/episodes?limit=50",
+        "top" => "/me/top/tracks?limit=30&time_range=short_term",
+        "recent" => "/me/player/recently-played?limit=50",
+        "detail" => details_path(query),
+        _ => "",
+    }
+}
+
+priv fn field(json: std.json.Cursor, key: str) -> std.json.Cursor from { json } {
+    json.field(key) ?? std.json.Cursor.new("null")
+}
+
+priv fn first_item(items: std.json.Cursor) -> std.json.Cursor from { items } {
+    items.index(0) ?? std.json.Cursor.new("null")
+}
+
+priv fn string_at(json: std.json.Cursor, key: str) -> str { json.str_or(key, "") ?? "" }
+
+priv fn image_url(images: std.json.Cursor) -> str {
+    let album = images.index(1) ?? first_item(images)
+    let url = string_at(album, "url")
+    if url.is_empty() { string_at(first_item(images), "url") } else { url }
+}
+
+priv fn artist_names(list: std.json.Cursor) -> str {
+    let artists = list
+    let names: Vec<str> = []
+    while true {
+        let .Some(artist) = artists.next_elem() ?? .None else { break }
+        let name = string_at(artist, "name")
+        if !name.is_empty() { names.push(name) }
+    }
+    std.text.join(names, ", ")
+}
+
+priv fn decode_item(json: std.json.Cursor) -> Track {
+    let uri = string_at(json, "uri")
+    let kind = string_at(json, "type")
+    let parent = if kind == "episode" { field(json, "show") } else { field(json, "album") }
+    let artists = field(json, "artists")
+    let cover = image_url(field(json, "images"))
+    if cover.is_empty() { cover = image_url(field(parent, "images")) }
+    let artist = artist_names(artists)
+    if artist.is_empty() { artist = string_at(field(json, "owner"), "display_name") }
+    if artist.is_empty() { artist = string_at(json, "publisher") }
+    if artist.is_empty() { artist = string_at(parent, "publisher") }
+    Track {
+        uri: uri.clone(), kind: if kind.is_empty() { item_kind(uri) } else { kind },
+        title: string_at(json, "name"), artist, cover,
+        album: string_at(parent, "name"),
+        album_uri: string_at(parent, "uri"),
+        artist_uri: string_at(first_item(artists), "uri"),
+        duration: json.u64_or("duration_ms", 0) ?? 0,
+        unavailable: !(json.bool_or("is_playable", true) ?? true) || spotify_uri(uri).is_empty(),
+    }
+}
+
+priv struct Page {
+    items: Vec<Track> = []
+    next: str = ""
+    error: str = ""
+}
+
+priv fn next_page(url: str) -> str {
+    let base = "https://api.spotify.com/v1"
+    if !url.starts_with("$base/") || url.contains("\r") || url.contains("\n") { return "" }
+    url[base.len()..url.len()].clone()
+}
+
+priv fn decode_page(text: str, section: str) -> Page {
+    let root = std.json.Cursor.new(text)
+    if !string_at(root, "uri").is_empty() { return Page { items: [decode_item(root)] } }
+    let result = if section.is_empty() { root } else { field(root, section) }
+    let rows = result.field("items") catch {
+        std.json.Bad { .. } => { return Page { error: "O Spotify não disponibilizou esta lista." } },
+    }
+    let page = Page { next: next_page(string_at(result, "next")) }
+    while true {
+        let .Some(row) = rows.next_elem() ?? .None else { break }
+        let direct = !string_at(row, "uri").is_empty()
+        let obj = if direct { row } else {
+            row.field("item") ?? (row.field("track") ?? (row.field("episode") ?? (row.field("album") ?? field(row, "show"))))
+        }
+        let item = decode_item(obj)
+        if !item.uri.is_empty() { page.items.push(item) }
+    }
+    page
+}
+
+priv fn decode_devices(text: str) -> Vec<Track> {
+    let root = std.json.Cursor.new(text)
+    let devices = field(root, "devices")
+    let list: Vec<Track> = []
+    while true {
+        let .Some(device) = devices.next_elem() ?? .None else { break }
+        let id = string_at(device, "id")
+        let active = device.bool_or("is_active", false) ?? false
+        let kind = string_at(device, "type")
+        list.push(Track {
+            kind: "device", uri: id.clone(), title: string_at(device, "name"),
+            artist: if active { "$kind · Em uso" } else { kind },
+            unavailable: id.is_empty() || (device.bool_or("is_restricted", false) ?? false),
+        })
+    }
+    list
+}
+
+priv struct Playback {
+    track: Track = Track {}
+    position: u64 = 0
+    active: bool = false
+    playing: bool = false
+    volume: u64 = 0
+    repeat: str = "off"
+    shuffle: bool = false
+    device: str = ""
+    name: str = ""
+    quality: str = ""
+}
+
+priv fn web_playback(text: str) -> Playback {
+    let obj = std.json.Cursor.new(text)
+    let device = field(obj, "device")
+    Playback {
+        track: decode_item(field(obj, "item")),
+        position: obj.u64_or("progress_ms", 0) ?? 0,
+        playing: obj.bool_or("is_playing", false) ?? false,
+        active: device.bool_or("is_active", false) ?? false,
+        volume: device.u64_or("volume_percent", 0) ?? 0,
+        repeat: obj.str_or("repeat_state", "off") ?? "off",
+        shuffle: obj.bool_or("shuffle_state", false) ?? false,
+        device: string_at(device, "id"),
+        name: string_at(device, "name"),
+    }
+}
+
+priv fn web_queue(text: str) -> Vec<Track> {
+    let root = std.json.Cursor.new(text)
+    let queue = field(root, "queue")
+    let list: Vec<Track> = []
+    while true {
+        let .Some(row) = queue.next_elem() ?? .None else { break }
+        let track = decode_item(row)
+        if !track.uri.is_empty() { list.push(track) }
+    }
+    list
+}

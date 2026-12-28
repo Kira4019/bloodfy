@@ -1,0 +1,17 @@
+Package {
+    name: "bloodfy"
+    version: "0.2.0"
+    entry: "bloodfy.main"
+    ffi: Ffi {
+        symbols: [
+            "gtk_*", "gdk_*", "g_*", "cairo_*", "pango_*", "bf_*",
+            "mpv_*", "taglib_*", "SHA256", "flock", "close", "umask", "setlocale"
+        ]
+        linux: Link {
+            libs: [
+                "gtk-4", "gobject-2.0", "glib-2.0", "gio-2.0", "gdk_pixbuf-2.0",
+                "cairo", "pango-1.0", "mpv", "tag_c", "crypto"
+            ]
+        }
+    }
+}

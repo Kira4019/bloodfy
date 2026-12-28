@@ -1,0 +1,211 @@
+namespace bloodfy
+
+@derive(std.Json, Eq)
+priv struct MediaState {
+    track: Track = Track {}
+    id: str = "/org/mpris/MediaPlayer2/TrackList/NoTrack"
+    status: str = "Stopped"
+    volume: u64 = 0
+    repeat: str = "off"
+    shuffle: bool = false
+    next: bool = false
+    full: bool = false
+}
+
+priv fn media_state(window: u64) -> MediaState needs { Gtk } {
+    std.json.decode<MediaState>(Gtk.data(window, c"media") ?? "") ?? MediaState {}
+}
+
+priv fn media_position(window: u64) -> u64 needs { Gtk } {
+    std.num.parse_u64(Gtk.data(window, c"playhead") ?? "") ?? 0
+}
+
+priv fn media_uri(path: str) -> str {
+    if path.starts_with("/") { return "file://${url_encode(path).replace("%2F", "/").replace("%2f", "/")}" }
+    path.clone()
+}
+
+priv fn media_metadata(state: MediaState) -> u64 needs { DBus } {
+    let dict = DBus.dictionary(0)
+    defer DBus.release(dict)
+    let item = state.track
+    provide { std.mem.Arena } {
+        let id = std.ffi.CStr.from_str(state.id) ?? c"/org/mpris/MediaPlayer2/TrackList/NoTrack"
+        DBus.insert(dict, c"mpris:trackid", DBus.path(id))
+        if !item.uri.is_empty() {
+            DBus.insert(dict, c"xesam:title", dbus_text(title_of(item)))
+            let artist = std.ffi.CStr.from_str(item.artist) ?? c""
+            let names: [u64; 1] = [artist.as_ptr()]
+            DBus.insert(dict, c"xesam:artist", DBus.strings(names))
+            DBus.insert(dict, c"xesam:album", dbus_text(item.album))
+            DBus.insert(dict, c"xesam:url", dbus_text(media_uri(item.uri)))
+            DBus.insert(dict, c"mpris:length", DBus.integer(std.num.min(item.duration, 31536000000).to_i64() * 1000))
+            if !item.cover.is_empty() { DBus.insert(dict, c"mpris:artUrl", dbus_text(media_uri(item.cover))) }
+        }
+    }
+    DBus.finish(dict)
+}
+
+priv fn mpris_value(key: str, state: MediaState, pos: u64) -> u64 needs { DBus } {
+    match key {
+        "Identity" => DBus.string(c"Bloodfy"),
+        "DesktopEntry" => DBus.string(c"bloodfy"),
+        "CanQuit" | "CanRaise" | "CanSetFullscreen" | "CanPlay" | "CanControl" => DBus.boolean(1),
+        "CanPause" | "CanGoPrevious" => DBus.boolean(flag(!state.track.uri.is_empty())),
+        "Fullscreen" => DBus.boolean(flag(state.full)),
+        "HasTrackList" => DBus.boolean(0),
+        "SupportedUriSchemes" => {
+            let schemes: [u64; 2] = [c"file".as_ptr(), c"spotify".as_ptr()]
+            DBus.strings(schemes)
+        },
+        "SupportedMimeTypes" => {
+            let types: [u64; 7] = [
+                c"audio/mpeg".as_ptr(), c"audio/flac".as_ptr(), c"audio/x-wav".as_ptr(),
+                c"audio/ogg".as_ptr(), c"audio/mp4".as_ptr(), c"audio/aac".as_ptr(), c"audio/opus".as_ptr(),
+            ]
+            DBus.strings(types)
+        },
+        "PlaybackStatus" => dbus_text(state.status),
+        "LoopStatus" => DBus.string(match state.repeat { "track" => c"Track", "context" => c"Playlist", _ => c"None" }),
+        "Volume" => DBus.decimal(state.volume.to_f64() / 100.0),
+        "Rate" | "MinimumRate" | "MaximumRate" => DBus.decimal(1.0),
+        "Position" => DBus.integer(std.num.min(31536000000, pos).to_i64() * 1000),
+        "Metadata" => media_metadata(state),
+        "CanSeek" => DBus.boolean(flag(state.track.duration > 0)),
+        "CanGoNext" => DBus.boolean(flag(state.next)),
+        "Shuffle" => DBus.boolean(flag(state.shuffle)),
+        _ => 0,
+    }
+}
+
+priv fn emit_changes(bus: u64, dict: u64, interface: std.ffi.CStr) needs { DBus } {
+    let none: Vec<u64> = []
+    let args: [u64; 3] = [DBus.string(interface), DBus.finish(dict), DBus.strings(none.view_of())]
+    let _ = DBus.emit(bus, 0, bus_path(), c"org.freedesktop.DBus.Properties", c"PropertiesChanged", DBus.tuple(args), 0)
+}
+
+priv fn signal_media(bus: u64, state: MediaState, old: MediaState) needs { DBus } {
+    if state.full != old.full {
+        let root = DBus.dictionary(0)
+        DBus.insert(root, c"Fullscreen", DBus.boolean(flag(state.full)))
+        emit_changes(bus, root, c"org.mpris.MediaPlayer2")
+        DBus.release(root)
+    }
+    let dict = DBus.dictionary(0)
+    defer DBus.release(dict)
+    if state.track != old.track {
+        DBus.insert(dict, c"Metadata", media_metadata(state))
+        DBus.insert(dict, c"CanSeek", mpris_value("CanSeek", state, 0))
+        DBus.insert(dict, c"CanPause", mpris_value("CanPause", state, 0))
+        DBus.insert(dict, c"CanGoPrevious", mpris_value("CanGoPrevious", state, 0))
+    }
+    if state.next != old.next { DBus.insert(dict, c"CanGoNext", mpris_value("CanGoNext", state, 0)) }
+    if state.status != old.status { DBus.insert(dict, c"PlaybackStatus", dbus_text(state.status)) }
+    if state.repeat != old.repeat { DBus.insert(dict, c"LoopStatus", mpris_value("LoopStatus", state, 0)) }
+    if state.shuffle != old.shuffle { DBus.insert(dict, c"Shuffle", DBus.boolean(flag(state.shuffle))) }
+    if state.volume != old.volume { DBus.insert(dict, c"Volume", mpris_value("Volume", state, 0)) }
+    emit_changes(bus, dict, player_interface())
+}
+
+priv fn publish_media(mut app: App, bus: u64) needs { Gtk, DBus, Platform } {
+    if bus == 0 { return }
+    let window = app.ui.window
+    let now = current_time(app)
+    set_data(window, c"playhead", "$now")
+    let prefs = app.session.preferences
+    let item = app.player.track.clone()
+    let queue = app.session.queue
+    let next = app.source != .Local || !queue.manual.is_empty() || !queue.upcoming.is_empty() ||
+        (prefs.repeat == "context" && !queue.context.is_empty())
+    if item.cover.is_empty() { item.cover = app.cover_paths.lookup(item.uri) ?? "" }
+    let state = MediaState {
+        track: item.clone(), next, full: Gtk.is_fullscreen(window) != 0,
+        status: if app.player.playing { "Playing" } else if item.uri.is_empty() || app.stopped { "Stopped" } else { "Paused" },
+        volume: if prefs.muted { 0 } else { prefs.volume }, repeat: prefs.repeat.clone(), shuffle: prefs.shuffle,
+    }
+    if item.uri == app.media.track.uri { state.id = app.media.id.clone() }
+    else if !item.uri.is_empty() { state.id = "/org/mpris/MediaPlayer2/Track/${digest(item.uri).replace("-", "_")}" }
+    if state != app.media || !app.media_ready {
+        set_data(window, c"media", std.json.encode(state))
+        signal_media(bus, state, app.media)
+        app.media = state
+        app.media_ready = true
+    }
+    if app.seeked {
+        app.seeked = false
+        let time = DBus.integer(std.num.min(31536000000, now).to_i64() * 1000)
+        let _ = DBus.emit(bus, 0, bus_path(), player_interface(), c"Seeked", dbus_tuple(time), 0)
+    }
+}
+
+@c_fn("bf_get")
+pub fn dbus_get(_bus: u64, _sender: u64, _path: u64, _interface: u64, property: std.ffi.CStr, _error: u64, window: u64) -> u64 {
+    provide { DBus, Gtk } {
+        mpris_value(property.to_str() ?? "", media_state(window), media_position(window))
+    }
+}
+
+@c_fn("bf_set")
+pub fn dbus_set(_bus: u64, _sender: u64, _path: u64, _interface: u64, property: std.ffi.CStr, value: u64, _error: u64, window: u64) -> i32 {
+    provide { Gtk, DBus } {
+        let event = match property.to_str() ?? "" {
+            "Volume" => {
+                let v = DBus.read_decimal(value)
+                if v >= 0.0 && v <= 1.0 { "absolute-volume:${(v * 100.0 + 0.5).to_u64()}" }
+                else if v > 1.0 { "absolute-volume:100" } else { "absolute-volume:0" }
+            },
+            "Shuffle" => if DBus.read_switch(value) != 0 { "shuffle:on" } else { "shuffle:off" },
+            "LoopStatus" => match DBus.read_text(value, 0) ?? "" {
+                "Track" => "repeat:track",
+                "Playlist" => "repeat:context",
+                _ => "repeat:off",
+            },
+            "Fullscreen" => if (DBus.read_switch(value) != 0) != (Gtk.is_fullscreen(window) != 0) { "fullscreen" } else { "" },
+            "Rate" => if DBus.read_decimal(value) == 0.0 { "pause" } else { "" },
+            _ => "",
+        }
+        send_event(data_handle(window), event)
+        1
+    }
+}
+
+@c_fn("bf_method")
+pub fn dbus_method(_bus: u64, _sender: u64, _path: u64, _interface: u64, method: std.ffi.CStr, args: u64, call: u64, window: u64) {
+    provide { Gtk, DBus } {
+        let name = method.to_str() ?? ""
+        if name == "Command" {
+            let answer = cli_answer(window, arg_string(args, 0))
+            DBus.done(call, dbus_tuple(dbus_text(answer)))
+            return
+        }
+        let action = match name {
+            "Raise" => "raise",
+            "Quit" => "quit",
+            "Play" => "play",
+            "Pause" => "pause",
+            "PlayPause" => "toggle",
+            "Stop" => "stop",
+            "Next" => "next",
+            "Previous" => "previous",
+            "Seek" => "relative-seek:${arg_i64(args, 0) / 1000}",
+            "SetPosition" => {
+                let target = arg_string(args, 0)
+                let us = arg_i64(args, 1)
+                let state = media_state(window)
+                if target == state.id && us >= 0 && us.to_u64() / 1000 <= state.track.duration { "position:${us / 1000}" } else { "" }
+            },
+            "OpenUri" => {
+                let uri = arg_string(args, 0)
+                let path = media_target(uri)
+                if path.is_empty() {
+                    DBus.reject(call, c"org.freedesktop.DBus.Error.InvalidArgs", c"Use file:/// or a Spotify URI")
+                    return
+                }
+                "external:$path"
+            },
+            _ => "",
+        }
+        send_event(data_handle(window), action)
+        DBus.done(call, 0)
+    }
+}

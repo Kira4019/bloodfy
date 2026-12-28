@@ -1,0 +1,92 @@
+namespace bloodfy
+
+priv fn media_target(uri: str) -> str {
+    if uri.starts_with("file:///") { return uri_decode(uri.strip_prefix("file://") ?? "") }
+    spotify_uri(uri)
+}
+
+priv fn cli_answer(window: u64, command: str) -> str needs { Gtk } {
+    let queue = data_handle(window)
+    match command {
+        "status" => { return media_state(window).status },
+        "title" => { return media_state(window).track.title },
+        "raise" | "play" | "pause" | "toggle" | "stop" | "next" | "previous" | "quit" => {},
+        _ if command.starts_with("external:/") || command.starts_with("external:spotify:") => {},
+        _ => { return "invalid" },
+    }
+    send_event(queue, command)
+    "ok"
+}
+
+priv fn absolute_argument(arg: str) -> str needs { Platform } {
+    if arg.starts_with("file://") || !spotify_uri(arg).is_empty() { return media_target(arg) }
+    provide { std.mem.Arena } {
+        let .Some(path) = Platform.absolute(std.ffi.CStr.from_str(arg) ?? c"", 0) else { return "" }
+        defer Platform.free(path.as_ptr())
+        path.to_str() ?? ""
+    }
+}
+
+priv fn application_cli(paths: Paths, args: Vec<str>) -> u8
+    needs { Gtk, Canvas, DBus, Audio, Platform, Tags, Loopback, std.Unsafe, std.sys.Stdio,
+            std.sys.Process, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let first = if args.is_empty() { "" } else { args[0].clone() }
+    if first == "--help" || first == "help" {
+        let _ = try std.sys.Stdio.write_out("Uso: bloodfy [gui] [--safe-theme] [ARQUIVO, PASTA ou URI…]\n     bloodfy status|title|play|pause|toggle|stop|next|previous|quit\n")
+        return 0
+    }
+    match first {
+        "status" | "title" | "play" | "pause" | "toggle" | "stop" | "next" | "previous" | "quit" if args.len() == 1 => {
+            let .Some(answer) = cli_call(first) else {
+                std.sys.Stdio.eprintln("O Bloodfy não está respondendo na sessão gráfica.")
+                return 1
+            }
+            if first == "status" || first == "title" { let _ = try std.sys.Stdio.write_out("$answer\n") }
+            return 0
+        },
+        _ => {},
+    }
+    let inputs: Vec<str> = []
+    let start: u64 = if first == "gui" || first == "--" { 1 } else { 0 }
+    for i in start..args.len() {
+        let arg = args[i].clone()
+        if arg == "--silent-test" || arg == "--safe-theme" { inputs.push(arg) }
+        else {
+            let target = absolute_argument(arg)
+            if target.is_empty() {
+                std.sys.Stdio.eprintln("Arquivo ou URI inválido: $arg")
+                return 2
+            }
+            inputs.push(target)
+        }
+    }
+    if !prepare(paths) {
+        std.sys.Stdio.eprintln("Não foi possível preparar os diretórios do Bloodfy.")
+        return 2
+    }
+    let lock = single_instance(paths)
+    if lock >= 0 {
+        defer { let _ = Platform.close(lock) }
+        return run_application(paths, inputs)
+    }
+    let ready = false
+    for _ in 0..30 {
+        if (cli_call("raise") ?? "") == "ok" {
+            ready = true
+            break
+        }
+        Platform.sleep(50000)
+    }
+    if ready {
+        for target in inputs {
+            if target == "--silent-test" || target == "--safe-theme" { continue }
+            if (cli_call("external:$target") ?? "") != "ok" {
+                std.sys.Stdio.eprintln("Não foi possível encaminhar: $target")
+                return 1
+            }
+        }
+        return 0
+    }
+    std.sys.Stdio.eprintln("Não foi possível conectar à janela do Bloodfy.")
+    1
+}
