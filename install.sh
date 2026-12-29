@@ -7,7 +7,7 @@ usage() {
 
 source_dir=
 repo=
-ref=v0.2.0
+ref=v0.2.1
 prefix=${PREFIX:-"$HOME/.local"}
 while [ "$#" -gt 0 ]; do
     case "$1" in

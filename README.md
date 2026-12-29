@@ -2,52 +2,86 @@
 
 Player independente para Linux escrito em Blood. A janela GTK 4, a biblioteca, a fila e os controles de mídia pertencem ao próprio Bloodfy. O áudio local usa libmpv e os metadados usam TagLib. Não é necessário instalar ou abrir o Spotifast.
 
-## Instalar no Linux
+## Instalação
 
-### Pacote .deb (Ubuntu 26.04, amd64)
+Os pacotes estão na [release v0.2.1](https://github.com/Kira4019/bloodfy/releases/tag/v0.2.1). Todos os pacotes binários são para processadores Intel e AMD de 64 bits.
 
-Na pasta em que baixou o pacote:
+### Arch Linux
 
-```sh
-sudo apt install ./bloodfy_0.2.0_amd64.deb
-```
-
-### AppImage (x86_64)
+Atualize o sistema e instale o [pacote do pacman](https://github.com/Kira4019/bloodfy/releases/download/v0.2.1/bloodfy-0.2.1-1-x86_64.pkg.tar.zst) a partir da pasta de downloads.
 
 ```sh
-chmod +x Bloodfy-0.2.0-x86_64.AppImage
-./Bloodfy-0.2.0-x86_64.AppImage
+sudo pacman -Syu
+sudo pacman -U ./bloodfy-0.2.1-1-x86_64.pkg.tar.zst
 ```
 
-O AppImage foi compilado para a base do Ubuntu 26.04 e usa a glibc e os drivers do sistema. Se o FUSE estiver indisponível, execute com `APPIMAGE_EXTRACT_AND_RUN=1`. Para as funções que dependem de programas externos, veja a lista de dependências abaixo.
+Abra **Bloodfy** no menu ou rode `bloodfy`.
 
-### Compilar e instalar pelo terminal
+### Linux com AppImage
 
-Com o Blood e as dependências de compilação instalados, execute da pasta do projeto:
+O instalador funciona por usuário em distribuições x86_64 com glibc 2.43 ou superior. Ele baixa e verifica a AppImage, instala em `${XDG_DATA_HOME:-~/.local/share}/bloodfy` e adiciona o Bloodfy ao menu. A opção do menu extrai a imagem ao iniciar, inclusive em sistemas sem FUSE.
 
 ```sh
-sh ./install.sh
+curl -fsSLo install-bloodfy-linux.sh https://github.com/Kira4019/bloodfy/releases/download/v0.2.1/install-bloodfy-linux.sh
+sh install-bloodfy-linux.sh
 ```
 
-O instalador executa os testes, compila e instala em `~/.local` por padrão. Use `--prefix DIRETÓRIO` para mudar o destino. A sessão gráfica precisa ter o diretório `bin` do prefixo no PATH.
-
-Para instalar por uma tag publicada no GitHub, substitua `DONO/REPOSITÓRIO` pelo destino do projeto:
+Para usar de forma portátil, baixe a [AppImage](https://github.com/Kira4019/bloodfy/releases/download/v0.2.1/Bloodfy-0.2.1-x86_64.AppImage) e execute:
 
 ```sh
-repo=DONO/REPOSITÓRIO
-curl -fsSLo install-bloodfy.sh "https://raw.githubusercontent.com/$repo/v0.2.0/install.sh"
-sh install-bloodfy.sh --repo "$repo" --ref v0.2.0
+chmod +x Bloodfy-0.2.1-x86_64.AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 ./Bloodfy-0.2.1-x86_64.AppImage
 ```
 
-No Ubuntu 26.04, instale as dependências de compilação com:
+### Ubuntu 26.04
+
+Baixe o [pacote .deb](https://github.com/Kira4019/bloodfy/releases/download/v0.2.1/bloodfy_0.2.1_amd64.deb) e, na pasta de downloads, execute:
+
+```sh
+sudo apt install ./bloodfy_0.2.1_amd64.deb
+```
+
+Abra **Bloodfy** no menu ou rode `bloodfy`.
+
+### Windows via WSL 2
+
+O Bloodfy usa Ubuntu 26.04 e WSLg para abrir a janela no Windows 11 ou no Windows 10 21H2 ou posterior, em um computador x64. Abra o PowerShell como administrador e instale o Ubuntu se ele ainda não estiver configurado. Reinicie o Windows se solicitado e abra o Ubuntu uma vez para criar seu usuário. [Documentação do Ubuntu para WSL](https://ubuntu.com/wsl/docs/stable/howto/install-ubuntu-wsl2/)
+
+```powershell
+wsl --install -d Ubuntu-26.04
+```
+
+Depois, no PowerShell normal, baixe e execute o instalador:
+
+```powershell
+Invoke-WebRequest -UseBasicParsing https://github.com/Kira4019/bloodfy/releases/download/v0.2.1/install-bloodfy-windows.ps1 -OutFile install-bloodfy-windows.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-bloodfy-windows.ps1
+```
+
+O script instala o pacote dentro do Ubuntu. Abra **Bloodfy** pelo menu Iniciar ou rode `wsl.exe -d Ubuntu-26.04 --exec bloodfy`. No seletor do Bloodfy, os arquivos do disco C ficam em `/mnt/c`. Recursos como o login do Spotify e o chaveiro dependem da configuração da sessão Linux no WSL.
+
+### Compilar pelo terminal
+
+Com o Blood 0.0.23 e as bibliotecas de desenvolvimento instalados, execute:
+
+```sh
+curl -fsSLo install-bloodfy.sh https://raw.githubusercontent.com/Kira4019/bloodfy/v0.2.1/install.sh
+sh install-bloodfy.sh --repo Kira4019/bloodfy --ref v0.2.1
+```
+
+Se você já baixou o código-fonte, execute `sh ./install.sh` na pasta do projeto. O instalador roda os testes e instala em `~/.local`. Para mudar o destino, use `--prefix DIRETÓRIO`. A sessão gráfica precisa ter o diretório `bin` do prefixo no PATH.
+
+No Ubuntu 26.04, instale as bibliotecas de desenvolvimento com:
 
 ```sh
 sudo apt install build-essential clang lld pkg-config libgtk-4-dev libtag1-dev libmpv-dev libssl-dev
 ```
 
-### Gerar pacotes
+## Gerar pacotes
 
-Execute em um ambiente Ubuntu 26.04 amd64 com as dependências acima e o Blood 0.0.23. Para gerar o `.deb`, instale também `dpkg-dev`. Para gerar a AppImage, disponibilize executáveis de [linuxdeploy](https://github.com/linuxdeploy/linuxdeploy/releases) e [appimagetool](https://github.com/AppImage/appimagetool/releases).
+No Arch Linux, com `base-devel` e o Blood 0.0.23 no PATH, execute `makepkg -s` a partir de `packaging/arch`.
+
+Para o `.deb` e a AppImage, use um ambiente Ubuntu 26.04 amd64 com o Blood 0.0.23 e as dependências de compilação acima. Para o `.deb`, instale também `dpkg-dev`. Para a AppImage, baixe [linuxdeploy](https://github.com/linuxdeploy/linuxdeploy/releases) e [appimagetool](https://github.com/AppImage/appimagetool/releases).
 
 ```sh
 ./packaging/build-deb.sh

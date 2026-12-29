@@ -1,0 +1,30 @@
+pkgname=bloodfy
+pkgver=0.2.1
+pkgrel=1
+pkgdesc='Player de música local e cliente Spotify em GTK 4'
+arch=('x86_64')
+url='https://github.com/Kira4019/bloodfy'
+depends=('gtk4' 'glib2' 'gdk-pixbuf2' 'cairo' 'pango' 'mpv' 'taglib' 'openssl')
+optdepends=('curl: acesso à API do Spotify e busca de letras'
+            'tar: instalação do Spotify Soloist'
+            'xdg-utils: abrir a página de autenticação'
+            'libsecret: guardar credenciais no chaveiro da sessão'
+            'ffmpeg: extrair capas de arquivos locais')
+makedepends=('clang' 'lld')
+options=('!lto')
+
+build() {
+    cd "$startdir/../.."
+    "${BLOOD:-blood}" build -o "$srcdir/bloodfy"
+}
+
+check() {
+    cd "$startdir/../.."
+    "${BLOOD:-blood}" check
+    "${BLOOD:-blood}" test
+}
+
+package() {
+    install -Dm755 "$srcdir/bloodfy" "$pkgdir/usr/bin/bloodfy"
+    install -Dm644 "$startdir/../../bloodfy.desktop" "$pkgdir/usr/share/applications/bloodfy.desktop"
+}
