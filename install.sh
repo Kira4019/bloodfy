@@ -55,6 +55,8 @@ if [ -n "$repo" ]; then
     tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work/src"
 else
     cp -- "$source_dir"/*.blood "$source_dir/bloodfy.desktop" "$work/src/"
+    mkdir -p "$work/src/packaging"
+    cp -- "$source_dir/packaging/platform.c" "$work/src/packaging/"
 fi
 
 if ! (cd "$work/src" && "$blood" check && "$blood" test && "$blood" build -o "$work/bloodfy"); then

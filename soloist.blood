@@ -79,7 +79,7 @@ priv fn start_soloist(paths: Paths, volume: u64, normalize: bool) -> u64 needs {
 
 priv fn stop_soloist(child: u64) needs { Platform } {
     if child == 0 { return }
-    Platform.signal(child, 15)
+    Platform.stop_child(child)
     let _ = Platform.wait(child, 0, 0)
     Platform.unref(child)
 }

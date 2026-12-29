@@ -229,7 +229,7 @@ priv fn disk_worker(bus: Bus, paths: Paths) needs { std.sys.Fs, std.sys.Process,
                 }
             },
             "browser" => {
-                if command_output("xdg-open", [job.path.clone()], 6000).is_some() { continue }
+                if open_browser(job.path.clone()) { continue }
                 result.error = "Falha ao abrir o navegador."
             },
             _ => {},

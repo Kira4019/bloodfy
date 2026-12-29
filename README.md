@@ -43,6 +43,12 @@ sudo apt install ./bloodfy_0.2.1_amd64.deb
 
 Abra **Bloodfy** no menu ou rode `bloodfy`.
 
+### Windows x64 nativo
+
+Baixe o [instalador do Bloodfy para Windows x64](https://github.com/Kira4019/bloodfy/releases/tag/v0.2.1-windows), execute o arquivo `Bloodfy-0.2.1-Setup-x64.exe` e abra **Bloodfy** pelo menu Iniciar. O instalador inclui as DLLs e as fontes DejaVu.
+
+A instalação e a abertura com texto legível foram verificadas no Wine. A reprodução e o login do Spotify ainda precisam de validação em Windows real.
+
 ### Windows via WSL 2
 
 O Bloodfy usa Ubuntu 26.04 e WSLg para abrir a janela no Windows 11 ou no Windows 10 21H2 ou posterior, em um computador x64. Abra o PowerShell como administrador e instale o Ubuntu se ele ainda não estiver configurado. Reinicie o Windows se solicitado e abra o Ubuntu uma vez para criar seu usuário. [Documentação do Ubuntu para WSL](https://ubuntu.com/wsl/docs/stable/howto/install-ubuntu-wsl2/)

@@ -66,7 +66,7 @@ priv fn application_cli(paths: Paths, args: Vec<str>) -> u8
     }
     let lock = single_instance(paths)
     if lock >= 0 {
-        defer { let _ = Platform.close(lock) }
+        defer Platform.close_instance(lock)
         return run_application(paths, inputs)
     }
     let ready = false

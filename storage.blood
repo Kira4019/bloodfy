@@ -13,6 +13,16 @@ priv fn base_dir(key: str, fallback: str) -> str needs { std.sys.Env } {
 }
 
 priv fn directories() -> Paths needs { std.sys.Env } {
+    if (std.sys.Env.var("OS") ?? "") == "Windows_NT" {
+        let roaming = std.sys.Env.var("APPDATA") ?? std.sys.Env.var("USERPROFILE") ?? "."
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? roaming.clone()
+        return Paths {
+            config: "$roaming/Bloodfy",
+            data: "$local/Bloodfy/data",
+            cache: "$local/Bloodfy/cache",
+            runtime: "$local/Bloodfy/runtime",
+        }
+    }
     let home = std.sys.Env.var("HOME") ?? ""
     let data = base_dir("XDG_DATA_HOME", "$home/.local/share")
     let config = base_dir("XDG_CONFIG_HOME", "$home/.config")

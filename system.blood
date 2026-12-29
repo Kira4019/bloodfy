@@ -4,16 +4,17 @@ shareable extern service Platform {
     fn wake_ui(context: u64) = "g_main_context_wakeup"
     fn sleep(microseconds: u64) = "g_usleep"
     fn time() -> i64 = "g_get_real_time"
-    fn mask(mode: u32) -> u32 = "umask"
-    fn locale(category: i32, locale: std.ffi.CStr) -> u64 = "setlocale"
+    fn private_files() = "bf_private_files"
+    fn configure_fonts() = "bf_configure_fonts"
+    fn numeric_locale() = "bf_numeric_locale"
     fn absolute(file: std.ffi.CStr, base: u64) -> Option<std.ffi.CStr> = "g_canonicalize_filename"
     fn free(ptr: u64) = "g_free"
     fn sha256(data: [u8], @ptr mut out: [u8]) -> u64 = "SHA256"
-    fn open_file(path: std.ffi.CStr, flags: i32, mode: i32) -> i32 = "g_open"
-    fn lock(fd: i32, operation: i32) -> i32 = "flock"
-    fn close(fd: i32) -> i32 = "close"
+    fn lock_instance(path: std.ffi.CStr) -> i32 = "bf_lock_instance"
+    fn close_instance(fd: i32) = "bf_close_instance"
+    fn open_uri(uri: std.ffi.CStr, context: u64, err: u64) -> i32 = "g_app_info_launch_default_for_uri"
     fn process(@ptr args: [u64], flags: u32, err: u64) -> u64 = "g_subprocess_newv"
-    fn signal(child: u64, signum: i32) = "g_subprocess_send_signal"
+    fn stop_child(child: u64) = "bf_stop_child"
     fn wait(child: u64, cancel: u64, err: u64) -> i32 = "g_subprocess_wait"
     fn unref(handle: u64) = "g_object_unref"
 }
@@ -29,15 +30,15 @@ priv fn digest(text: str) -> str needs { Platform } {
 priv fn single_instance(paths: Paths) -> i32 needs { Platform } {
     provide { std.mem.Arena } {
         let file = std.ffi.CStr.from_str("${paths.runtime}/instance.lock") ?? c""
-        // O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600.
-        let fd = Platform.open_file(file, 655426, 384)
-        if fd < 0 { return -1 }
-        if Platform.lock(fd, 6) != 0 {
-            let _ = Platform.close(fd)
-            return -1
-        }
-        fd
+        Platform.lock_instance(file)
     }
+}
+
+priv fn open_browser(url: str) -> bool needs { Platform, std.sys.Process } {
+    let opened = provide { std.mem.Arena } {
+        Platform.open_uri(std.ffi.CStr.from_str(url) ?? c"", 0, 0) != 0
+    }
+    opened || command_output("xdg-open", [url.clone()], 6000).is_some()
 }
 
 priv fn command_output(program: str, args: Vec<str>, timeout_ms: u64) -> Option<str> needs { std.sys.Process } {

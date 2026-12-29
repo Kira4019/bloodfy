@@ -115,7 +115,7 @@ priv fn sign_in(mut account: Account, client: str, cancel: std.sync.Atomic<bool>
     if listener == 0 { return "A porta local 8989 está ocupada. Feche outro login em andamento e tente de novo." }
     defer Platform.unref(listener)
     let url = consent_url(client, state, digest(verifier))
-    if command_output("xdg-open", [url], 10000).is_none() { return "Não foi possível abrir o navegador." }
+    if !open_browser(url) { return "Não foi possível abrir o navegador." }
     let deadline = clock_ms() + 180000
     while clock_ms() < deadline {
         if cancel.load(.Acquire) { return "Login cancelado." }
