@@ -7,7 +7,7 @@ usage() {
 
 source_dir=
 repo=
-ref=v0.2.1
+ref=v1.0.0
 prefix=${PREFIX:-"$HOME/.local"}
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -56,7 +56,7 @@ if [ -n "$repo" ]; then
 else
     cp -- "$source_dir"/*.blood "$source_dir/bloodfy.desktop" "$work/src/"
     mkdir -p "$work/src/packaging"
-    cp -- "$source_dir/packaging/platform.c" "$work/src/packaging/"
+    cp -- "$source_dir/packaging/platform.c" "$source_dir/packaging/stage.c" "$work/src/packaging/"
 fi
 
 if ! (cd "$work/src" && "$blood" check && "$blood" test && "$blood" build -o "$work/bloodfy"); then

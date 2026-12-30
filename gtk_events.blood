@@ -107,7 +107,7 @@ pub fn files_callback(dialog: u64, response: i32, queue: u64) {
                 if Gtk.path(file) is .Some(p) {
                     let path = p.to_str() ?? ""
                     Platform.free(p.as_ptr())
-                    if path.starts_with("/") { send_event(queue, "$kind:$path") }
+                    if local_path(path) { send_event(queue, "$kind:$path") }
                 }
                 Platform.unref(file)
             }

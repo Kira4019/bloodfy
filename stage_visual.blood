@@ -1,0 +1,322 @@
+namespace bloodfy
+
+// ABI shared with the small GTK-owned allocation in packaging/stage.c.
+@repr(C)
+@derive(Copy)
+priv struct StageFrame {
+    blur: u64 = 0
+    cover: u64 = 0
+    previous_blur: u64 = 0
+    previous_cover: u64 = 0
+    last_frame: i64 = 0
+    cover_start: i64 = 0
+    mode_start: i64 = 0
+    time: f64 = 0.0
+    level: f64 = 0.0
+    energy: f64 = 0.0
+    motion: f64 = 0.0
+    pressure: f64 = 0.0
+    bars: i32 = 0
+    mode: i32 = 0
+    previous_mode: i32 = 0
+    playing: i32 = 0
+    detail: i32 = 1
+    quality: i32 = -1
+    signal_ready: i32 = 0
+    signal: SignalFrame = SignalFrame {}
+}
+
+priv fn stage_area(bars: i32) -> u64 needs { Canvas, std.Unsafe } {
+    let area = Canvas.stage_area()
+    let state = Canvas.stage_state(area)
+    if state != 0 {
+        std.ffi.MutPtr.from_raw<StageFrame>(state).write(StageFrame { bars, detail: 1 })
+        Canvas.draw(area, Canvas.stage_draw_cb().raw(), state, 0)
+    }
+    area
+}
+
+priv fn stage_transition(last: i64, start: i64, duration: f64) -> f64 {
+    if start == 0 { return 1.0 }
+    let t = std.num.clamp((last - start).to_f64() / duration, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn stage_tick_needed(frame: StageFrame) -> bool {
+    (frame.playing != 0 && frame.motion > 0.0 && frame.mode != 3) ||
+        frame.cover_start != 0 || frame.mode_start != 0 ||
+        std.f64.abs(frame.energy - frame.level) > 0.005
+}
+
+priv fn draw_stage_cover(cr: u64, image: u64, x: f64, y: f64, w: f64, h: f64, opacity: f64)
+    needs { Canvas } {
+    if image == 0 || opacity <= 0.0 { return }
+    let iw = Canvas.pixbuf_width(image).to_f64()
+    let ih = Canvas.pixbuf_height(image).to_f64()
+    if iw <= 0.0 || ih <= 0.0 { return }
+    let scale = std.num.max(w / iw, h / ih)
+    Canvas.save(cr)
+    Canvas.rect(cr, x, y, w, h)
+    Canvas.clip(cr)
+    Canvas.translate(cr, x + (w - iw * scale) * 0.5, y + (h - ih * scale) * 0.5)
+    Canvas.scale(cr, scale, scale)
+    Canvas.source_pixbuf(cr, image, 0.0, 0.0)
+    Canvas.paint_alpha(cr, opacity)
+    Canvas.restore(cr)
+}
+
+priv fn stage_shade(cr: u64, w: f64, h: f64, ambient: bool) needs { Canvas } {
+    let shade = Canvas.gradient(0.0, 0.0, w, h * 0.85)
+    Canvas.stop(shade, 0.0, 0.063, 0.033, 0.045, 0.95)
+    Canvas.stop(shade, 0.53, 0.10, 0.045, 0.065, if ambient { 0.30 } else { 0.55 })
+    Canvas.stop(shade, 1.0, 0.057, 0.031, 0.047, 0.91)
+    Canvas.pattern(cr, shade)
+    Canvas.paint(cr)
+    Canvas.drop_pattern(shade)
+}
+
+priv fn stage_ribbons(cr: u64, w: f64, h: f64, frame: StageFrame) needs { Canvas, VisualMath } {
+    let time = frame.time * frame.motion
+    let bands: u64 = if frame.detail == 0 { 6 } else { 13 }
+    let points: u64 = if frame.detail == 0 { 32 } else { 60 }
+    for band in 0..bands {
+        let depth = band.to_f64() / (bands - 1).to_f64()
+        Canvas.line(cr, 1.0 + 0.7 * (1.0 - depth))
+        Canvas.color(cr, 0.98, 0.36 + depth * 0.24, 0.56 + depth * 0.22,
+            (0.12 + frame.energy * 0.20) * (1.0 - 0.42 * depth))
+        for i in 0..points + 1 {
+            let p = i.to_f64() / points.to_f64()
+            let envelope = VisualMath.sin(p * 3.14159265359)
+            let wave = VisualMath.sin(p * 8.4 - time * 0.77 + depth * 1.75)
+                + 0.28 * VisualMath.sin(p * 14.0 + time * 0.52 - depth)
+            let x = w * (0.32 + 0.74 * p)
+            let y = h * (0.53 + 0.10 * depth + (0.12 + frame.energy * 0.09) * envelope * wave)
+            if i == 0 { Canvas.move_to(cr, x, y) } else { Canvas.line_to(cr, x, y) }
+        }
+        Canvas.stroke(cr)
+    }
+}
+
+priv fn stage_ambient(cr: u64, w: f64, h: f64, frame: StageFrame) needs { Canvas, VisualMath } {
+    let time = frame.time * frame.motion
+    let x = w * (0.73 + 0.05 * VisualMath.sin(time * 0.27))
+    let y = h * (0.49 + 0.07 * VisualMath.cos(time * 0.20))
+    let radius = std.num.min(w, h) * (0.32 + 0.10 * frame.energy)
+    let glow = Canvas.radial(x, y, 0.0, x, y, radius)
+    Canvas.stop(glow, 0.0, 0.98, 0.38, 0.47, 0.25 + frame.energy * 0.22)
+    Canvas.stop(glow, 0.57, 0.64, 0.19, 0.36, 0.12)
+    Canvas.stop(glow, 1.0, 0.64, 0.19, 0.36, 0.0)
+    Canvas.pattern(cr, glow)
+    Canvas.paint(cr)
+    Canvas.drop_pattern(glow)
+}
+
+priv fn draw_spectrum(cr: u64, w: f64, h: f64, frame: StageFrame) needs { Canvas, VisualMath } {
+    let left = w * 0.36
+    let span = w * 0.58
+    let base = h * 0.67
+    let tall = h * 0.32
+    let cell = span / 16.0
+    for grid in 0..4 {
+        let y = base - tall * grid.to_f64() / 3.0
+        Canvas.color(cr, 1.0, 0.85, 0.89, 0.12)
+        Canvas.line(cr, 1.0)
+        Canvas.move_to(cr, left, y)
+        Canvas.line_to(cr, left + span, y)
+        Canvas.stroke(cr)
+    }
+    for i in 0..16 {
+        let size = tall * frame.signal.bands[i]
+        let x = left + cell * i.to_f64() + cell * 0.16
+        Canvas.color(cr, 1.0, 0.36 + 0.30 * i.to_f64() / 15.0, 0.50 + 0.24 * i.to_f64() / 15.0, 0.90)
+        Canvas.rect(cr, x, base - size, cell * 0.67, size)
+        Canvas.fill(cr)
+    }
+}
+
+priv fn draw_waveform(cr: u64, w: f64, h: f64, frame: StageFrame) needs { Canvas, VisualMath } {
+    let x = w * 0.36
+    let span = w * 0.58
+    for channel in 0..2 {
+        let axis = h * (0.38 + 0.22 * channel.to_f64())
+        Canvas.color(cr, 1.0, 0.85, 0.89, 0.16)
+        Canvas.line(cr, 1.0)
+        Canvas.move_to(cr, x, axis)
+        Canvas.line_to(cr, x + span, axis)
+        Canvas.stroke(cr)
+        Canvas.color(cr, 1.0, if channel == 0 { 0.45 } else { 0.73 }, if channel == 0 { 0.61 } else { 0.80 }, 0.93)
+        Canvas.line(cr, 2.0)
+        for i in 0..64 {
+            let at = x + span * i.to_f64() / 63.0
+            let sample = if channel == 0 { frame.signal.left[i] } else { frame.signal.right[i] }
+            let y = axis - std.num.clamp(sample * 2.2, -1.0, 1.0) * h * 0.09
+            if i == 0 { Canvas.move_to(cr, at, y) } else { Canvas.line_to(cr, at, y) }
+        }
+        Canvas.stroke(cr)
+    }
+}
+
+priv fn stage_set_signal(area: u64, signal: Option<SignalFrame>) needs { Canvas, std.Unsafe } {
+    let data = Canvas.stage_state(area)
+    if data == 0 { return }
+    let state = std.ffi.MutPtr.from_raw<StageFrame>(data)
+    let frame = state.read()
+    let previous = frame.signal_ready
+    frame.signal_ready = if signal.is_some() { 1 } else { 0 }
+    if signal is .Some(ready) {
+        let mix = if previous == 0 { 1.0 } else { 0.62 }
+        for i in 0..16 { frame.signal.bands[i] += (ready.bands[i] - frame.signal.bands[i]) * mix }
+        frame.signal.left = ready.left
+        frame.signal.right = ready.right
+    } else { frame.signal = SignalFrame {} }
+    state.write(frame)
+    if frame.mode >= 4 && (previous != 0 || frame.signal_ready != 0) { Canvas.repaint(area) }
+}
+
+priv fn draw_stage_mode(cr: u64, w: f64, h: f64, frame: StageFrame, mode: i32) needs { Canvas, VisualMath } {
+    Canvas.color(cr, 0.065, 0.040, 0.057, 1.0)
+    Canvas.paint(cr)
+    if mode == 3 { return }
+    let cover_mix = stage_transition(frame.last_frame, frame.cover_start, 430000.0)
+    let time = frame.time * frame.motion
+    let x = -w * (0.065 + 0.026 * VisualMath.sin(time * 0.41))
+    let y = -h * (0.065 + 0.033 * VisualMath.cos(time * 0.32))
+    draw_stage_cover(cr, frame.previous_blur, x, y, w * 1.13, h * 1.13, 0.79 * (1.0 - cover_mix))
+    draw_stage_cover(cr, frame.blur, x, y, w * 1.13, h * 1.13, 0.79 * cover_mix)
+    stage_shade(cr, w, h, mode == 1)
+    if mode == 0 { stage_ribbons(cr, w, h, frame) }
+    else if mode == 1 || mode >= 4 && frame.signal_ready == 0 { stage_ambient(cr, w, h, frame) }
+    else if mode == 4 { draw_spectrum(cr, w, h, frame) }
+    else if mode == 5 { draw_waveform(cr, w, h, frame) }
+    else {
+        let side = std.num.min(w * 0.40, h * 0.58)
+        let ax = w * 0.72 - side * 0.5
+        let ay = h * 0.46 - side * 0.5
+        draw_stage_cover(cr, frame.previous_cover, ax, ay, side, side, 1.0 - cover_mix)
+        draw_stage_cover(cr, frame.cover, ax, ay, side, side, cover_mix)
+    }
+}
+
+@c_fn("bf_stage_draw")
+pub fn stage_draw(_area: u64, cr: u64, width: i32, height: i32, data: u64) {
+    provide { Canvas, VisualMath, std.Unsafe } {
+        let frame = std.ffi.Ptr.from_raw<StageFrame>(data).read()
+        let w = width.to_f64()
+        let h = height.to_f64()
+        if frame.bars != 0 {
+            Canvas.line(cr, std.num.max(1.2, w / 87.0))
+            Canvas.cap(cr, 1)
+            for i in 0..36 {
+                let x = w * (i.to_f64() + 1.5) / 38.0
+                let shape = 0.28 + 0.72 * std.f64.abs(VisualMath.sin(i.to_f64() * 0.44 + frame.time * frame.motion * 3.2))
+                let length = h * (0.08 + 0.71 * frame.energy * shape)
+                Canvas.color(cr, 0.95, 0.42 + 0.009 * i.to_f64(), 0.56 + 0.008 * i.to_f64(), 0.85)
+                Canvas.move_to(cr, x, h - 4.0)
+                Canvas.line_to(cr, x, h - 4.0 - length)
+                Canvas.stroke(cr)
+            }
+            return
+        }
+        let mix = stage_transition(frame.last_frame, frame.mode_start, 400000.0)
+        if mix < 1.0 {
+            draw_stage_mode(cr, w, h, frame, frame.previous_mode)
+            Canvas.push_group(cr)
+        }
+        draw_stage_mode(cr, w, h, frame, frame.mode)
+        if mix < 1.0 {
+            Canvas.pop_group(cr)
+            Canvas.paint_alpha(cr, mix)
+        }
+    }
+}
+
+@c_fn("bf_stage_tick")
+pub fn stage_tick(area: u64, clock: u64, data: u64) -> i32 {
+    provide { Canvas, VisualMath, std.Unsafe } {
+        let state = std.ffi.MutPtr.from_raw<StageFrame>(data)
+        let frame = state.read()
+        let now = Canvas.frame_time(clock)
+        let dt = if frame.last_frame == 0 { 0.0 } else { std.num.clamp((now - frame.last_frame).to_f64() / 1000000.0, 0.0, 0.05) }
+        frame.last_frame = now
+        if frame.playing != 0 { frame.time += dt }
+        if frame.playing != 0 && frame.quality == -1 && frame.mode == 0 && frame.bars == 0 {
+            let refresh: [i64; 1] = [0]
+            let presentation: [i64; 1] = [0]
+            Canvas.frame_refresh(clock, now, mut refresh, mut presentation)
+            let budget = std.num.clamp(refresh[0].to_f64() / 1000000.0, 0.004, 0.033)
+            frame.pressure = std.num.clamp(frame.pressure + (if dt > budget * 1.5 { dt } else { -dt * 0.45 }), 0.0, 0.5)
+            if frame.pressure > 0.28 { frame.detail = 0 }
+            else if frame.pressure < 0.06 { frame.detail = 1 }
+        }
+        let response = if frame.level > frame.energy { 16.0 } else { 7.0 }
+        frame.energy += (frame.level - frame.energy) * (1.0 - VisualMath.exp(-dt * response))
+        if stage_transition(now, frame.cover_start, 430000.0) >= 1.0 { frame.cover_start = 0 }
+        if stage_transition(now, frame.mode_start, 400000.0) >= 1.0 { frame.mode_start = 0 }
+        state.write(frame)
+        Canvas.repaint(area)
+        1
+    }
+}
+
+priv fn stage_set_cover(area: u64, path: str, fade: bool) needs { Canvas, Platform, std.Unsafe } {
+    let data = Canvas.stage_state(area)
+    if data == 0 { return }
+    let state = std.ffi.MutPtr.from_raw<StageFrame>(data)
+    let frame = state.read()
+    if frame.previous_blur != 0 { Platform.unref(frame.previous_blur) }
+    if frame.previous_cover != 0 { Platform.unref(frame.previous_cover) }
+    frame.previous_blur = frame.blur
+    frame.previous_cover = frame.cover
+    frame.cover = provide { std.mem.Arena } {
+        if path.is_empty() { 0 } else { Canvas.pixbuf(std.ffi.CStr.from_str(path) ?? c"", 640, 640, 1, 0) }
+    }
+    frame.blur = if frame.cover == 0 { 0 } else {
+        let ratio = 20.0 / std.num.max(Canvas.pixbuf_width(frame.cover), Canvas.pixbuf_height(frame.cover)).to_f64()
+        Canvas.scale_pixbuf(frame.cover,
+            std.num.max(1, (Canvas.pixbuf_width(frame.cover).to_f64() * ratio).to_i32()),
+            std.num.max(1, (Canvas.pixbuf_height(frame.cover).to_f64() * ratio).to_i32()), 2)
+    }
+    frame.cover_start = if fade { frame.last_frame } else { 0 }
+    state.write(frame)
+    Canvas.repaint(area)
+}
+
+priv fn stage_animate(area: u64, mut id: u32, level: f64, motion: f64, mode: i32, playing: bool, quality: i32)
+    needs { Canvas, std.Unsafe } {
+    let data = Canvas.stage_state(area)
+    if data == 0 { return }
+    let state = std.ffi.MutPtr.from_raw<StageFrame>(data)
+    let frame = state.read()
+    frame.level = level
+    frame.motion = motion
+    frame.playing = if playing { 1 } else { 0 }
+    if frame.quality != quality {
+        frame.quality = quality
+        frame.detail = if quality == 0 { 0 } else { 1 }
+        frame.pressure = 0.0
+        Canvas.repaint(area)
+    }
+    if frame.mode != mode {
+        frame.previous_mode = frame.mode
+        frame.mode = mode
+        frame.mode_start = if motion > 0.0 { frame.last_frame } else { 0 }
+        Canvas.repaint(area)
+    }
+    if motion == 0.0 {
+        if frame.energy != level || frame.cover_start != 0 || frame.mode_start != 0 { Canvas.repaint(area) }
+        frame.energy = level
+        frame.cover_start = 0
+        frame.mode_start = 0
+    }
+    let needed = stage_tick_needed(frame)
+    if needed && id == 0 {
+        frame.last_frame = 0
+        id = Canvas.tick_on(area, Canvas.stage_tick_cb().raw(), data, 0)
+    }
+    if !needed && id != 0 {
+        Canvas.tick_off(area, id)
+        id = 0
+        frame.last_frame = 0
+    }
+    state.write(frame)
+}

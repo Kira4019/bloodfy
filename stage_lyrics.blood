@@ -1,0 +1,176 @@
+namespace bloodfy
+
+// The scroller owns the tick callback. Its target is a child of the sheet.
+@repr(C)
+@derive(Copy)
+priv struct StageScroll {
+    target: u64
+    start: i64 = 0
+    from: f64 = 0.0
+    duration: f64
+}
+
+priv fn cancel_stage_scroll(mut app: App) needs { Gtk, Canvas } {
+    let scroll = app.ui.stage.scroll
+    if app.stage_scroll_tick != 0 && (Gtk.data(scroll, c"bf-scroll-tick") ?? "") == "active" {
+        Canvas.tick_off(scroll, app.stage_scroll_tick)
+        Gtk.put(scroll, c"bf-scroll-tick", 0, 0)
+    }
+    app.stage_scroll_tick = 0
+}
+
+priv fn update_stage_lyrics(mut app: App, present: bool, reserve: bool) needs { Gtk, Canvas } {
+    let stage = app.ui.stage
+    if app.stage_lyric_revision == app.lyric_revision && app.stage_lyric_present == present &&
+        app.stage_lyric_pending == reserve { return }
+    app.stage_lyric_revision = app.lyric_revision
+    app.stage_lyric_present = present
+    app.stage_lyric_pending = reserve
+    cancel_stage_scroll(mut app)
+    clear_box(stage.sheet)
+    app.stage_lyric_rows.clear()
+    app.stage_lyric_row = std.u64.MAX
+    app.stage_word_count = std.u64.MAX
+    app.stage_lyric_height = 0
+    app.stage_timed = present && app.lyrics.lines[0].ms != std.u64.MAX
+    Gtk.show(stage.scroll, flag(present || reserve))
+    Gtk.expand(stage.info, flag(!present && !reserve))
+    mark(stage.page, c"stage-with-lyrics", present || reserve)
+    if !present { return }
+    Gtk.opacity(stage.sheet, if app.stage_timed { 0.0 } else { 1.0 })
+    Gtk.valign(stage.sheet, if app.stage_timed { 0 } else { 3 })
+    Gtk.policy(stage.scroll, 2, if app.stage_timed { 3 } else { 1 })
+    Gtk.can_target(stage.scroll, flag(!app.stage_timed))
+    Gtk.focusable(stage.scroll, flag(!app.stage_timed))
+    Gtk.adjustment(Gtk.scroll_pos(stage.scroll), 0.0)
+    if app.lyric_from_lrclib { tooltip(stage.scroll, "Fonte: LRCLIB") }
+    else { Gtk.tooltip(stage.scroll, c"") }
+    if app.stage_timed {
+        app.stage_lyric_top = col(stage.sheet, 0, "")
+        Gtk.request(app.stage_lyric_top, 0, 1)
+    }
+    for entry in app.lyrics.lines {
+        if app.stage_timed && entry.ms == std.u64.MAX { break }
+        let verse = label(stage.sheet, entry.text, if app.stage_timed { "stage-verse" } else { "stage-plain" })
+        Gtk.xalign(verse, 0.0)
+        Gtk.wrap(verse, 1)
+        Gtk.wrap_mode(verse, 2)
+        app.stage_lyric_rows.push(verse)
+    }
+    if app.stage_timed { app.stage_lyric_bottom = col(stage.sheet, 0, "") }
+}
+
+@c_fn("bf_stage_scroll")
+priv fn stage_scroll_frame(scroll: u64, clock: u64, context: u64) -> i32 {
+    provide { Gtk, Canvas, std.Unsafe } {
+        let ptr = std.ffi.MutPtr.from_raw<StageScroll>(context)
+        let move_to = ptr.read()
+        let adjust = Gtk.scroll_pos(scroll)
+        let viewport = Gtk.page_size(adjust)
+        let height = Gtk.height(move_to.target)
+        if viewport < 1.0 || height < 1 { return 1 }
+
+        let x: [f64; 1] = [0.0]
+        let y: [f64; 1] = [0.0]
+        if Gtk.translate(move_to.target, scroll, 0.0, 0.0, mut x, mut y) == 0 { return 1 }
+        let current = Gtk.offset(adjust)
+        let target = std.num.clamp(current + y[0] + height.to_f64() * 0.5 - viewport * 0.5,
+            0.0, std.num.max(0.0, Gtk.upper(adjust) - viewport))
+        let now = Canvas.frame_time(clock)
+        if move_to.start == 0 {
+            move_to.start = now
+            move_to.from = current
+            ptr.write(move_to)
+        }
+        let t = if move_to.duration == 0.0 { 1.0 }
+            else { std.num.clamp((now - move_to.start).to_f64() / move_to.duration, 0.0, 1.0) }
+        let remaining = 1.0 - t
+        let ease = 1.0 - remaining * remaining * remaining
+        Gtk.adjustment(adjust, move_to.from + (target - move_to.from) * ease)
+        if t < 1.0 { return 1 }
+        Gtk.put(scroll, c"bf-scroll-tick", 0, 0)
+        0
+    }
+}
+
+priv fn stage_words_sung(entry: Lyric, time: i64) -> u64 {
+    let low: u64 = 0
+    let high = entry.words.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if entry.words[mid].ms.to_i64() <= time { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn stage_neighbors(rows: Vec<u64>, active: u64, enabled: bool) needs { Gtk } {
+    if active >= rows.len() { return }
+    if active > 0 { mark(rows[active - 1], c"stage-neighbor", enabled) }
+    if active + 1 < rows.len() { mark(rows[active + 1], c"stage-neighbor", enabled) }
+}
+
+priv fn paint_stage_lyrics(mut app: App, position: u64) needs { Gtk, Canvas, std.Unsafe } {
+    if !app.stage_timed || app.stage_lyric_rows.is_empty() { return }
+    let stage = app.ui.stage
+    let time = position.to_i64() + app.lyrics.offset + app.lyric_adjust
+    let index = active_lyric(app.lyrics, time)
+    let previous = app.stage_lyric_row
+    let changed = index != previous
+    if changed {
+        stage_neighbors(app.stage_lyric_rows, previous, false)
+        stage_neighbors(app.stage_lyric_rows, index, true)
+        if previous < app.stage_lyric_rows.len() {
+            let old = app.stage_lyric_rows[previous]
+            mark(old, c"stage-singing", false)
+            // The visible text is unchanged, but the word markup must be cleared.
+            provide { std.mem.Arena } {
+                Gtk.label_text(old, std.ffi.CStr.from_str(app.lyrics.lines[previous].text) ?? c"")
+            }
+        }
+        app.stage_lyric_row = index
+        app.stage_word_count = std.u64.MAX
+        if index < app.stage_lyric_rows.len() { mark(app.stage_lyric_rows[index], c"stage-singing", true) }
+    }
+    if index < app.stage_lyric_rows.len() {
+        let entry = app.lyrics.lines[index]
+        if !entry.words.is_empty() {
+            let count = stage_words_sung(entry, time)
+            if count != app.stage_word_count {
+                app.stage_word_count = count
+                provide { std.mem.Arena } {
+                    let markup = lyric_markup(entry, time)
+                    Gtk.markup(app.stage_lyric_rows[index], std.ffi.CStr.from_str(markup) ?? c"")
+                }
+            }
+        }
+    }
+    let height = Gtk.height(stage.scroll)
+    let resized = height > 0 && height != app.stage_lyric_height
+    if resized {
+        app.stage_lyric_height = height
+        Gtk.request(app.stage_lyric_top, 0, height / 2)
+        Gtk.request(app.stage_lyric_bottom, 0, height / 2)
+    }
+    if (!resized && !changed) || height < 1 { return }
+    cancel_stage_scroll(mut app)
+    let target = app.stage_lyric_rows[if index < app.stage_lyric_rows.len() { index } else { 0 }]
+    let prefs = app.session.preferences
+    let adjacent = index < app.stage_lyric_rows.len() && previous < app.stage_lyric_rows.len() &&
+        index <= previous + 2 && previous <= index + 2
+    let duration = if resized || !adjacent || motion_amount(prefs) == 0.0 { 0.0 }
+        else { std.num.clamp(prefs.motion_ms, 100, 400).to_f64() * 1000.0 }
+    let context = Gtk.alloc(32)
+    std.ffi.MutPtr.from_raw<StageScroll>(context).write(StageScroll { target, duration })
+    set_data(stage.scroll, c"bf-scroll-tick", "active")
+    app.stage_scroll_tick = Canvas.tick_on(stage.scroll, Gtk.stage_scroll_fn().raw(), context, Gtk.free_fn().raw())
+    Gtk.opacity(stage.sheet, 1.0)
+}
+
+test "palavras do palco acompanham as marcas e retrocesso" {
+    let lyrics = read_lyrics("[00:02.00]<00:02.00>Um <00:02.30>dois <00:02.90>três\n[00:05.00]Outra linha")
+    assert stage_words_sung(lyrics.lines[0], 1999) == 0
+    assert stage_words_sung(lyrics.lines[0], 2300) == 2
+    assert stage_words_sung(lyrics.lines[0], 2910) == 3
+    assert stage_words_sung(lyrics.lines[0], 2220) == 1
+    assert stage_words_sung(lyrics.lines[1], 5900) == 0
+}

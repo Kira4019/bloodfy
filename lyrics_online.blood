@@ -1,0 +1,170 @@
+namespace bloodfy
+
+@derive(std.Json)
+priv struct LyricLookup {
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    duration: u64 = 0
+}
+
+priv fn lyric_match_rank(entry: std.json.Cursor, lookup: LyricLookup, quality: u64) -> u64 {
+    if fold(string_at(entry, "trackName").trim()) != fold(lookup.title.trim()) ||
+        fold(string_at(entry, "artistName").trim()) != fold(lookup.artist.trim()) { return std.u64.MAX }
+    let seconds = entry.f64_or("duration", 0.0) ?? 0.0
+    if lookup.duration > 0 && (seconds <= 0.0 || seconds >= 31536000.0) { return std.u64.MAX }
+    let delta = if lookup.duration > 0 {
+        std.f64.abs(seconds * 1000.0 - lookup.duration.to_f64()).to_u64()
+    } else { 0 }
+    if delta > 4000 { return std.u64.MAX }
+    let album = fold(lookup.album.trim())
+    let album_cost: u64 = if album.is_empty() || fold(string_at(entry, "albumName").trim()) == album { 0 } else { 5000 }
+    quality + album_cost + delta
+}
+
+priv fn select_lyric_id(response: str, lookup: LyricLookup) -> u64 {
+    let root = std.json.Cursor.new(response)
+    let best: u64 = 0
+    let best_rank: u64 = std.u64.MAX
+    for _ in 0..40 {
+        let .Some(entry) = root.next_elem() ?? .None else { break }
+        let id = entry.u64_or("id", 0) ?? 0
+        if id == 0 { continue }
+        let synced = entry.bool_or("hasSyncedLyrics", false) ?? false
+        let plain = entry.bool_or("hasPlainLyrics", false) ?? false
+        let instrumental = entry.bool_or("instrumental", false) ?? false
+        if !synced && !plain && !instrumental { continue }
+        let rank = lyric_match_rank(entry, lookup, if synced || instrumental { 0 } else { 10000 })
+        if rank < best_rank {
+            best = id
+            best_rank = rank
+        }
+    }
+    best
+}
+
+priv fn read_online_lyric(response: str, lookup: LyricLookup) -> Lyrics {
+    let entry = std.json.Cursor.new(response)
+    if lyric_match_rank(entry, lookup, 0) == std.u64.MAX { return Lyrics {} }
+    if entry.bool_or("instrumental", false) ?? false { return Lyrics { instrumental: true } }
+    let synced = read_lyrics(string_at(entry, "syncedLyrics"))
+    if !synced.lines.is_empty() && synced.lines[0].ms != std.u64.MAX { return synced }
+    read_lyrics(string_at(entry, "plainLyrics"))
+}
+
+priv fn query_lyric_api(path: str) -> Option<str> needs { std.sys.Process } {
+    command_output("curl", ["-q", "--fail", "--silent", "--show-error", "--globoff",
+        "--proto", "=https", "--connect-timeout", "3", "--max-time", "7",
+        "--max-filesize", "524288", "--user-agent", "Bloodfy/1.0.0 (https://github.com/Kira4019/bloodfy)",
+        "https://lrclib.net/api/$path"], 8000)
+}
+
+priv fn fetch_online_lyrics(lookup: LyricLookup) -> Lyrics needs { std.sys.Process } {
+    if lookup.title.trim().is_empty() || lookup.artist.trim().is_empty() { return Lyrics {} }
+    // The search contains only title and artist. Album and duration stay local.
+    let exact = "track_name=${url_encode(lookup.title)}&artist_name=${url_encode(lookup.artist)}"
+    let .Some(response) = query_lyric_api("v2/search?$exact") else {
+        return Lyrics { error: "Não foi possível consultar o LRCLIB. Tente novamente mais tarde." }
+    }
+    let id = select_lyric_id(response, lookup)
+    if id == 0 {
+        let search = url_encode("${lookup.title} ${lookup.artist}")
+        let .Some(fallback) = query_lyric_api("v2/search?q=$search") else {
+            return Lyrics { error: "Não foi possível completar a busca no LRCLIB." }
+        }
+        id = select_lyric_id(fallback, lookup)
+    }
+    if id == 0 { return Lyrics { error: "O LRCLIB não encontrou uma letra compatível com esta faixa." } }
+    let .Some(record) = query_lyric_api("get/$id") else {
+        return Lyrics { error: "O LRCLIB encontrou a faixa, mas não foi possível baixar a letra." }
+    }
+    let result = read_online_lyric(record, lookup)
+    if result.lines.is_empty() && !result.instrumental {
+        result.error = "O registro do LRCLIB não contém uma letra compatível."
+    }
+    result
+}
+
+priv fn supports_online_lyrics(source: Source, track: Track) -> bool {
+    if source == .Local { return is_file(track) }
+    track.uri.starts_with("spotify:track:") && spotify_uri(track.uri) == track.uri
+}
+
+priv fn can_find_online_lyrics(app: App) -> bool {
+    supports_online_lyrics(app.source, app.player.track) && app.lyric_uri == app.player.track.uri &&
+        !app.player.track.title.trim().is_empty() && !app.player.track.artist.trim().is_empty() &&
+        app.lyrics.lines.is_empty() && !app.lyrics.instrumental && !app.lyric_loading
+}
+
+priv fn lyric_consent_path(paths: Paths, spotify: bool) -> str {
+    if spotify { "${paths.config}/lyrics-online-spotify" } else { "${paths.config}/lyrics-online" }
+}
+
+priv fn toggle_automatic_lyrics(mut app: App, spotify: bool) needs { std.sys.Fs } {
+    let enabled = if spotify { !app.lyric_spotify_auto } else { !app.lyric_auto }
+    let value = if enabled { "enabled" } else { "disabled" }
+    if !save_text(lyric_consent_path(app.paths, spotify), value) {
+        notify(mut app, "Não foi possível salvar a preferência de letras.")
+        return
+    }
+    if spotify { app.lyric_spotify_auto = enabled } else { app.lyric_auto = enabled }
+    if enabled && !app.lyric_loading { app.lyric_attempt_ticket = 0 }
+    app.redraw = true
+}
+
+priv fn try_automatic_lyrics(mut app: App, bus: Bus) {
+    let enabled = if app.source == .Local { app.lyric_auto && app.player.playing } else { app.lyric_spotify_auto }
+    if enabled && app.lyric_online_ticket == 0 &&
+        app.lyric_attempt_ticket != app.lyric_ticket && can_find_online_lyrics(app) {
+        find_online_lyrics(mut app, bus)
+    }
+}
+
+priv fn find_online_lyrics(mut app: App, bus: Bus) {
+    if !can_find_online_lyrics(app) { return }
+    if app.lyric_online_ticket != 0 {
+        notify(mut app, "Aguarde a busca anterior de letras terminar.")
+        return
+    }
+    let track = app.player.track
+    let lookup = LyricLookup {
+        title: track.title.clone(), artist: track.artist.clone(), album: track.album.clone(), duration: track.duration,
+    }
+    app.lyric_loading = true
+    app.lyric_online_ticket = app.lyric_ticket
+    app.lyric_attempt_ticket = app.lyric_ticket
+    app.redraw = true
+    let _ = bus.art.send(Job {
+        kind: "lyrics-online", path: track.uri.clone(), body: std.json.encode(lookup), ticket: app.lyric_ticket,
+    })
+}
+
+test "LRCLIB selects the synchronized record for the right title, artist and duration" {
+    let lookup = LyricLookup { title: "Sinal", artist: "Artista", album: "Disco", duration: 60000 }
+    let rows = r#"[
+      {"id":1,"trackName":"Sinal","artistName":"Outro","albumName":"Disco","duration":60,"hasSyncedLyrics":true},
+      {"id":2,"trackName":"Sinal","artistName":"Artista","albumName":"Disco","duration":120,"hasSyncedLyrics":true},
+      {"id":3,"trackName":"Sinal","artistName":"Artista","albumName":"Disco","duration":60,"hasPlainLyrics":true},
+      {"id":4,"trackName":"Sinal","artistName":"Artista","albumName":"Disco","duration":61,"hasSyncedLyrics":true}
+    ]"#
+    assert select_lyric_id(rows, lookup) == 4
+    assert select_lyric_id(rows, LyricLookup { title: "Sinal", artist: "Artista", duration: 85000 }) == 0
+}
+
+test "LRCLIB reads synchronized, plain and instrumental records" {
+    let lookup = LyricLookup { title: "Teste", artist: "Artista" }
+    let synced = read_online_lyric(r#"{"trackName":"Teste","artistName":"Artista","syncedLyrics":"[00:02.00]Marca sintética"}"#, lookup)
+    let plain = read_online_lyric(r#"{"trackName":"Teste","artistName":"Artista","plainLyrics":"Letra sintética"}"#, lookup)
+    assert synced.lines.len() == 1 && synced.lines[0].ms == 2000
+    assert plain.lines.len() == 1 && plain.lines[0].ms == std.u64.MAX
+    assert read_online_lyric(r#"{"trackName":"Teste","artistName":"Artista","instrumental":true}"#, lookup).instrumental
+}
+
+test "Spotify lyrics accept tracks from Connect and Soloist but exclude episodes" {
+    let track = Track { uri: "spotify:track:0123456789012345678901" }
+    let episode = Track { uri: "spotify:episode:0123456789012345678901" }
+    assert supports_online_lyrics(.Connect, track)
+    assert supports_online_lyrics(.Soloist, track)
+    assert !supports_online_lyrics(.Local, track)
+    assert !supports_online_lyrics(.Connect, episode)
+}

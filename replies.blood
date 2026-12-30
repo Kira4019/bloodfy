@@ -205,20 +205,52 @@ priv fn accept_mutation(mut app: App, bus: Bus, reply: Reply) {
     notify(mut app, "Playlist atualizada no Spotify.")
 }
 
-priv fn handle_reply(mut app: App, bus: Bus, move reply: Reply) needs { Platform, Audio, Gtk, std.Unsafe, std.sys.Fs } {
+priv fn handle_reply(mut app: App, bus: Bus, move reply: Reply) needs { Platform, Audio, Gtk, Canvas, std.Unsafe, std.sys.Fs } {
     match reply.kind {
+        "stage-signal" => {
+            if reply.ticket == app.signal_ticket {
+                app.signal_pending = false
+                if reply.key == app.signal_key && reply.key == app.player.track.uri {
+                    let start = ms_from_seconds(reply.text)
+                    let position = current_time(app)
+                    if !reply.signal.is_empty() && start <= position + 500 &&
+                        position < start + reply.signal.len() * signal_tick_ms {
+                        app.signal_buffer_ticket = reply.ticket
+                        app.signal_start = start
+                        app.signal_frames = reply.signal.clone()
+                    } else {
+                        app.signal_retry = clock_ms() + 550
+                    }
+                }
+            }
+            return
+        },
         "css-download" => { accept_theme_download(mut app, reply)
             return },
-        "lyrics" => {
+        "lyrics" | "lyrics-online" => {
+            if reply.kind == "lyrics-online" && app.lyric_online_ticket == reply.ticket {
+                app.lyric_online_ticket = 0
+            }
             if reply.ticket == app.lyric_ticket && reply.key == app.player.track.uri {
                 app.lyrics = reply.lyrics.clone()
+                app.lyric_revision += 1
+                app.lyric_from_lrclib = reply.kind == "lyrics-online" &&
+                    (!app.lyrics.lines.is_empty() || app.lyrics.instrumental)
                 app.lyric_loading = false
                 if app.route.page == "lyrics" || app.drawer && app.lyric_panel { app.redraw = true }
             }
             return
         },
         "cover" => {
-            app.cover_paths.insert(reply.key.clone(), cache_path(app.paths, reply.key))
+            let path = cache_path(app.paths, reply.key)
+            app.cover_paths.insert(reply.key.clone(), path.clone())
+            if app.sidebar_pending_covers.lookup(reply.key) is .Some(widgets) {
+                for artwork in widgets {
+                    clear_box(artwork)
+                    draw_cover(artwork, path, 26, "plum")
+                }
+                app.sidebar_pending_covers.insert(reply.key.clone(), [])
+            }
             if app.cover_changed == 0 { app.cover_changed = clock_ms() }
             return
         },

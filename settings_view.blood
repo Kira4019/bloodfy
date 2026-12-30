@@ -107,9 +107,15 @@ priv fn settings_page(mut app: App) needs { Gtk } {
     nav(settings, ui, "avatar-default", "Conta do Spotify", "page:account", false)
     nav(settings, ui, "audio-headphones", "Dispositivos e Soloist", "page:devices", false)
     nav(settings, ui, "preferences-system", "Equalizador local", "page:equalizer", false)
+    let auto = if app.lyric_auto { "Busca automática de letras ativada" } else { "Ativar busca automática de letras" }
+    nav(settings, ui, "media-view-subtitles", auto, "lyrics-auto-toggle", app.lyric_auto)
+    let spotify_auto = if app.lyric_spotify_auto { "Busca automática no Spotify ativada" } else { "Ativar busca automática no Spotify" }
+    nav(settings, ui, "media-view-subtitles", spotify_auto, "lyrics-spotify-toggle", app.lyric_spotify_auto)
+    paragraph(settings, "A busca envia apenas o título e o artista da faixa ao LRCLIB.", "muted")
     nav(settings, ui, "alarm", "Temporizador", "page:timer", app.sleep_at != 0 || app.sleep_track)
     nav(settings, ui, "view-restore", "Abrir miniplayer", "mini", false)
     nav(settings, ui, "view-fullscreen", "Tela cheia", "fullscreen", false)
+    deck_options_view(ui.page, ui, app.session.preferences)
     let _ = label(ui.page, "Atalhos", "subhead")
     paragraph(ui.page, "Espaço  ·  tocar ou pausar       Ctrl+K  ·  buscar       Ctrl+N  ·  nova playlist\nCtrl+← / →  ·  faixas       Ctrl+↑ / ↓  ·  volume       Ctrl+M  ·  silenciar\nCtrl+S  ·  aleatório       Ctrl+R  ·  repetir       F11  ·  tela cheia", "muted")
 }

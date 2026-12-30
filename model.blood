@@ -15,9 +15,15 @@ priv struct Track {
     unavailable: bool = false
 }
 
-priv fn is_file(track: Track) -> bool {
-    track.uri.starts_with("/")
+priv fn local_path(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    if path.len() < 3 { return false }
+    let letter = path.byte(0)
+    ((letter >= 65 && letter <= 90) || (letter >= 97 && letter <= 122)) &&
+        path.byte(1) == 58 && (path.byte(2) == 47 || path.byte(2) == 92)
 }
+
+priv fn is_file(track: Track) -> bool { local_path(track.uri) }
 
 priv fn playable(track: Track) -> bool {
     !track.unavailable && !track.uri.is_empty() && (track.kind == "track" || track.kind == "episode")
@@ -141,6 +147,11 @@ priv struct Preferences {
     density: i64 = 0
     motion_ms: u64 = 150
     motion_strength: u64 = 65
+    deck_hidden: Vec<str> = []
+    stage_view: str = "cinema"
+    stage_interval: u64 = 18
+    stage_auto: Vec<str> = ["cinema", "ambient", "artwork"]
+    stage_quality: str = "auto"
     css_themes: Vec<CssTheme> = []
     css_slot: u64 = std.u64.MAX
     css_enabled: bool = true

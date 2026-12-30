@@ -1,0 +1,79 @@
+namespace bloodfy
+
+priv fn stage_views() -> Vec<str> { ["cinema", "spectrum", "waveform", "ambient", "artwork", "minimal"] }
+
+priv fn stage_name(mode: str) -> str {
+    match mode {
+        "spectrum" => "Espectro",
+        "waveform" => "Forma de onda",
+        "ambient" => "Ambiente",
+        "artwork" => "Capa",
+        "minimal" => "Minimal",
+        "auto" => "Automático",
+        _ => "Cinema",
+    }
+}
+
+priv fn stage_mode(mode: str) -> i32 {
+    match mode { "ambient" => 1, "artwork" => 2, "minimal" => 3, "spectrum" => 4, "waveform" => 5, _ => 0 }
+}
+
+priv fn configured_stage_cycle(prefs: Preferences) -> Vec<str> {
+    let modes: Vec<str> = []
+    for mode in stage_views() {
+        if prefs.stage_auto.contains(mode) { modes.push(mode.clone()) }
+    }
+    if modes.is_empty() { modes.push("cinema") }
+    modes
+}
+
+priv fn current_stage_view(prefs: Preferences, time: u64) -> str {
+    if prefs.stage_view != "auto" { return prefs.stage_view.clone() }
+    let modes = configured_stage_cycle(prefs)
+    let interval = std.num.clamp(prefs.stage_interval, 8, 90) * 1000
+    modes[(time / interval) % modes.len()].clone()
+}
+
+priv fn stage_setting(mut app: App, op: str, value: str) {
+    match op {
+        "stage-view" => {
+            if value == "auto" || stage_views().contains(value) {
+                app.session.preferences.stage_view = value.clone()
+                app.stage_auto_time = 0
+            }
+        },
+        "stage-include" => {
+            if stage_views().contains(value) {
+                let included = app.session.preferences.stage_auto.clone()
+                if !included.contains(value) { app.session.preferences.stage_auto.push(value.clone()) }
+                else if configured_stage_cycle(app.session.preferences).len() > 1 {
+                    app.session.preferences.stage_auto = included.filter { view => view != value }
+                }
+                app.stage_auto_time = 0
+            }
+        },
+        "stage-interval" => {
+            let seconds = std.num.clamp(app.session.preferences.stage_interval, 8, 90)
+            app.session.preferences.stage_interval = if value == "less" { std.num.max(8, seconds - 2) }
+                else { std.num.min(90, seconds + 2) }
+            app.stage_auto_time = 0
+        },
+        "stage-quality" => {
+            app.session.preferences.stage_quality = match app.session.preferences.stage_quality {
+                "auto" => "high", "high" => "light", _ => "auto",
+            }
+        },
+        _ => {},
+    }
+    app.save_session = true
+}
+
+test "visualizador automático respeita modos escolhidos, intervalo e preferências antigas" {
+    let old = std.json.decode<Preferences>("{}") ?? Preferences {}
+    assert current_stage_view(old, 24000) == "cinema"
+    let prefs = Preferences { stage_view: "auto", stage_interval: 1, stage_auto: ["waveform", "ambient", "unknown"] }
+    assert current_stage_view(prefs, 7999) == "waveform"
+    assert current_stage_view(prefs, 8000) == "ambient"
+    assert current_stage_view(prefs, 16000) == "waveform"
+    assert current_stage_view(Preferences { stage_view: "auto", stage_auto: [] }, 40000) == "cinema"
+}

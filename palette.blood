@@ -1,0 +1,58 @@
+namespace bloodfy
+
+@derive(Copy)
+priv struct PerceptualColor {
+    lightness: f64
+    a: f64
+    b: f64
+}
+
+priv fn srgb_linear(channel: u64) -> f64 {
+    let value = channel.to_f64() / 255.0
+    if value <= 0.04045 { return value / 12.92 }
+    let base = (value + 0.055) / 1.055
+    // x^2.4 = x² · fifth_root(x)². The nonlinear branch starts above 0.09.
+    let root: f64 = 1.0
+    for _ in 0..8 {
+        let square = root * root
+        root = (4.0 * root + base / (square * square)) / 5.0
+    }
+    base * base * root * root
+}
+
+priv fn cube_root(value: f64) -> f64 {
+    if value <= 0.0 { return 0.0 }
+    let root: f64 = if value < 0.02 { 0.16 } else { 0.65 }
+    for _ in 0..10 { root = (2.0 * root + value / (root * root)) / 3.0 }
+    root
+}
+
+priv fn perceptual_color(red: u64, green: u64, blue: u64) -> PerceptualColor {
+    let r = srgb_linear(red)
+    let g = srgb_linear(green)
+    let b = srgb_linear(blue)
+    let l = cube_root(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = cube_root(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = cube_root(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    PerceptualColor {
+        lightness: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    }
+}
+
+priv fn accent_ink(red: u64, green: u64, blue: u64) -> str {
+    let light = 0.2126 * srgb_linear(red) + 0.7152 * srgb_linear(green) + 0.0722 * srgb_linear(blue)
+    let white = 1.05 / (light + 0.05)
+    let black = (light + 0.05) / 0.05
+    if white > black { "#ffffff" } else { "#000000" }
+}
+
+test "cores perceptuais rejeitam neutros e preservam contraste de Ruby" {
+    let neutral = perceptual_color(128, 128, 128)
+    assert std.f64.abs(neutral.a) < 0.00001 && std.f64.abs(neutral.b) < 0.00001
+    let ruby = perceptual_color(255, 89, 118)
+    assert ruby.lightness > 0.55 && ruby.a > 0.15
+    assert accent_ink(255, 89, 118) == "#000000"
+    assert accent_ink(30, 21, 42) == "#ffffff"
+}

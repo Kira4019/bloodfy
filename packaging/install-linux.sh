@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-version=0.2.1
+version=1.0.0
 asset="Bloodfy-$version-x86_64.AppImage"
 release="https://github.com/Kira4019/bloodfy/releases/download/v$version"
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}

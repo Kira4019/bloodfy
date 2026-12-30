@@ -2,6 +2,12 @@ namespace bloodfy
 
 priv fn next_ui_delay(app: App, now: u64) -> u32 {
     let due = app.last_audio + 155
+    if app.stage_active {
+        if app.stage_timed && app.player.playing { due = std.num.min(due, app.stage_frame + 33) }
+        if app.stage_activity + 3200 > now { due = std.num.min(due, app.stage_activity + 3200) }
+        if app.stage_volume_until > now { due = std.num.min(due, app.stage_volume_until) }
+    }
+    if app.stage_volume_at != 0 { due = std.num.min(due, app.stage_volume_at + stage_volume_delay(app.source)) }
     if app.lyric_scrolling { due = std.num.min(due, now + 16) }
     if app.seek_at != 0 { due = std.num.min(due, app.seek_at + 136) }
     if app.volume_at != 0 { due = std.num.min(due, app.volume_at + 96) }
@@ -12,7 +18,7 @@ priv fn next_ui_delay(app: App, now: u64) -> u32 {
 }
 
 priv fn run_gui(paths: Paths, bus: Bus, args: Vec<str>) -> u8
-    needs { Gtk, Canvas, DBus, Audio, Platform, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { Gtk, Canvas, VisualMath, DBus, Audio, Platform, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     Gtk.program(c"bloodfy")
     Gtk.app_name(c"Bloodfy")
     if Gtk.init() == 0 {
@@ -68,6 +74,7 @@ priv fn run_gui(paths: Paths, bus: Bus, args: Vec<str>) -> u8
         if previous != app.last_audio || app.redraw_deck || app.seeked { publish_media(mut app, media.connection) }
         if app.redraw_deck { refresh_cover_style(mut app, bus) }
         render(mut app, bus)
+        refresh_fullscreen(mut app, bus, clock_ms())
         if !app.exit && Gtk.visible(ui.window) != 0 && actions < 32 && replies < 32 {
             wait_for_ui(next_ui_delay(app, clock_ms()))
         }
@@ -78,7 +85,7 @@ priv fn run_gui(paths: Paths, bus: Bus, args: Vec<str>) -> u8
 }
 
 priv fn run_application(paths: Paths, args: Vec<str>) -> u8
-    needs { Gtk, Canvas, DBus, Audio, Platform, Tags, Loopback, std.Unsafe, std.sys.Stdio,
+    needs { Gtk, Canvas, VisualMath, DBus, Audio, Platform, Tags, Loopback, std.Unsafe, std.sys.Stdio,
             std.sys.Process, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     let bus = open_bus()
     let status = scope {
@@ -86,12 +93,14 @@ priv fn run_application(paths: Paths, args: Vec<str>) -> u8
         let solo = fork { solo_worker(bus, paths) }
         let disk = fork { disk_worker(bus, paths) }
         let art = fork { art_worker(bus, paths) }
+        let signal = fork { signal_worker(bus, paths) }
         let code = run_gui(paths, bus, args)
         close_bus(bus)
         std.tasks.Task.join_ok(move api)
         std.tasks.Task.join_ok(move solo)
         std.tasks.Task.join_ok(move disk)
         std.tasks.Task.join_ok(move art)
+        std.tasks.Task.join_ok(move signal)
         code
     }
     release_bus(move bus)
@@ -99,7 +108,7 @@ priv fn run_application(paths: Paths, args: Vec<str>) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Gtk, Canvas, DBus, Audio, Platform, Tags, Loopback, std.Unsafe } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Gtk, Canvas, VisualMath, DBus, Audio, Platform, Tags, Loopback, std.Unsafe } {
         Platform.private_files()
         Platform.configure_fonts()
         let paths = directories()

@@ -173,6 +173,13 @@ priv fn apply_sliders(mut app: App, bus: Bus, now: u64) needs { Gtk, Audio } {
         app.session.preferences.muted = false
         set_volume(mut app, bus)
     }
+    if app.stage_volume_at != 0 && now >= app.stage_volume_at + stage_volume_delay(app.source) {
+        let volume = std.num.clamp(Gtk.get_value(app.ui.stage.volume), 0.0, 100.0)
+        app.stage_volume_at = 0
+        app.session.preferences.volume = volume.to_u64()
+        app.session.preferences.muted = false
+        set_volume(mut app, bus)
+    }
     if app.filter_at != 0 && now > app.filter_at + 135 {
         app.filter_at = 0
         if !audio_set(app.audio, c"af", equalizer_filter(app.session.preferences)) {

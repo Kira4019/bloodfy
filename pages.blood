@@ -191,7 +191,8 @@ priv fn render_page(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
         "timer" => { timer_page(app) },
         "lyrics" => { lyrics_page(mut app, ui.page, ui.scroll, false) },
         "menu" => {
-            links(mut app, bus, ui.page)
+            links(app, ui.page)
+            draw_playlist_links(mut app, bus, ui.page, 0)
             nav(ui.page, ui, "avatar-default", "Conta", "page:account", false)
             nav(ui.page, ui, "audio-headphones", "Dispositivos", "page:devices", false)
             nav(ui.page, ui, "preferences-system", "Preferências", "page:settings", false)

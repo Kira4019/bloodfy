@@ -23,6 +23,8 @@ priv fn open_argument(mut app: App, bus: Bus, arg: str) needs { std.sys.Fs, Audi
 }
 
 priv fn initialize(mut app: App, bus: Bus, args: Vec<str>) needs { Audio, std.sys.Fs } {
+    app.lyric_auto = read_text(lyric_consent_path(app.paths, false), 16).trim() == "enabled"
+    app.lyric_spotify_auto = read_text(lyric_consent_path(app.paths, true), 16).trim() == "enabled"
     let prefs = app.session.preferences.clone()
     if is_file(app.session.queue.current) {
         app.player.track = app.session.queue.current.clone()
@@ -67,7 +69,10 @@ priv fn window_action(mut app: App, bus: Bus, op: str) needs { Gtk } {
         },
         "mini" => { mini_mode(mut app) },
         "fullscreen" => {
-            if Gtk.is_fullscreen(ui.window) == 0 { Gtk.fullscreen(ui.window) }
+            if Gtk.is_fullscreen(ui.window) == 0 {
+                if app.mini { mini_mode(mut app) }
+                Gtk.fullscreen(ui.window)
+            }
             else { Gtk.unfullscreen(ui.window) }
         },
         "escape" => {
@@ -115,6 +120,9 @@ priv fn dispatch(mut app: App, bus: Bus, action: str) needs { Gtk, Audio, Platfo
             open_argument(mut app, bus, value)
         },
         "stop" | "position" | "absolute-volume" | "relative-seek" => { media_control(mut app, bus, op, value) },
+        "lyrics-online" => { find_online_lyrics(mut app, bus) },
+        "lyrics-auto-toggle" => { toggle_automatic_lyrics(mut app, false) },
+        "lyrics-spotify-toggle" => { toggle_automatic_lyrics(mut app, true) },
         "lyric-panel" => {
             if app.route.page == "lyrics" {
                 app.lyric_panel = false
@@ -166,6 +174,38 @@ priv fn dispatch(mut app: App, bus: Bus, action: str) needs { Gtk, Audio, Platfo
         "drawer" | "mini" | "fullscreen" | "escape" | "quit" | "dismiss" | "focus-search" | "pick-folder" | "pick-files" => {
             window_action(mut app, bus, op)
         },
+        "deck-button" => { toggle_deck_button(mut app, value) },
+        "stage-view" | "stage-include" | "stage-interval" | "stage-quality" => {
+            stage_setting(mut app, op, value)
+        },
+        "stage-activity" => { if app.stage_active { app.stage_activity = clock_ms() } },
+        "stage-traverse" if app.stage_active => {
+            app.stage_keyboard = true
+            app.stage_tab_direction = if value == "back" { -1 } else { 1 }
+            app.stage_activity = clock_ms()
+        },
+        "stage-pointer" if app.stage_active => {
+            let xy = std.text.split_once(value, ":") ?? std.text.Pair { before: "", after: "" }
+            app.stage_keyboard = false
+            app.stage_pointer_x = (std.num.parse_i64(xy.before) ?? -1).to_i32()
+            app.stage_pointer_y = (std.num.parse_i64(xy.after) ?? -1).to_i32()
+            app.stage_activity = clock_ms()
+        },
+        "stage-pointer-out" => { app.stage_pointer_x = -1 },
+        "stage-volume-focus" => {
+            if app.stage_active {
+                app.stage_keyboard = true
+                app.stage_volume_until = clock_ms() + 2200
+                app.stage_volume_focus = true
+            }
+        },
+        "stage-volume" if app.stage_active => {
+            if app.source != .Local || app.stage_volume_at == 0 { app.stage_volume_at = clock_ms() }
+        },
+        "stage-seek" => {
+            set_slider(app.ui.position, Gtk.get_value(app.ui.stage.progress))
+            app.seek_at = clock_ms()
+        },
         "play-all" | "play" | "pause" | "toggle" | "previous" | "next" | "seek" | "shuffle" | "repeat" |
         "volume" | "mute" | "louder" | "quieter" | "current-album" | "current-artist" => {
             transport(mut app, bus, op, value)
@@ -189,11 +229,10 @@ priv fn tick(mut app: App, bus: Bus, connection: u64) needs { Gtk, Canvas, Audio
         let page = Gtk.page_size(app.sidebar_box)
         let position = Gtk.offset(app.sidebar_box)
         let total = app.library.lists.len() + app.playlists.len()
-        if position + page + 72.0 >= upper && app.sidebar_size < total {
-            app.sidebar_size = std.num.min(total, app.sidebar_size + 16)
-            let offset = position
-            draw_sidebar(mut app, bus)
-            Gtk.adjustment(app.sidebar_box, offset)
+        if page > 0.0 && position + page + 72.0 >= upper && app.sidebar_size < total {
+            let start = app.sidebar_size
+            app.sidebar_size = std.num.min(total, start + 16)
+            append_sidebar_playlists(mut app, bus, start, total)
         }
     }
     if now < app.last_audio + 155 { return }
@@ -209,6 +248,7 @@ priv fn tick(mut app: App, bus: Bus, connection: u64) needs { Gtk, Canvas, Audio
         if app.route.page == "timer" { app.redraw = true }
     }
     sync_lyrics(mut app, bus)
+    try_automatic_lyrics(mut app, bus)
     if app.cover_changed > 0 && now >= app.cover_changed + 350 {
         app.cover_changed = 0
         app.redraw_deck = true

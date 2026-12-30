@@ -1,5 +1,5 @@
 pkgname=bloodfy
-pkgver=0.2.1
+pkgver=1.0.0
 pkgrel=1
 pkgdesc='Player de música local e cliente Spotify em GTK 4'
 arch=('x86_64')

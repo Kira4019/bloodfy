@@ -18,6 +18,42 @@ priv struct App {
     session: Session
     ui: Ui
     audio: u64
+    stage_active: bool = false
+    stage_frame: u64 = 0
+    stage_activity: u64 = 0
+    stage_keyboard: bool = false
+    stage_tab_direction: i32 = 0
+    stage_volume_at: u64 = 0
+    stage_volume_until: u64 = 0
+    stage_volume_focus: bool = false
+    stage_volume_visible: bool = false
+    stage_pointer_x: i32 = -1
+    stage_pointer_y: i32 = -1
+    stage_color_path: str = ""
+    stage_cover_phase: bool = false
+    stage_lyric_revision: u64 = 0
+    stage_lyric_present: bool = false
+    stage_lyric_pending: bool = false
+    stage_timed: bool = false
+    stage_lyric_top: u64 = 0
+    stage_lyric_bottom: u64 = 0
+    stage_lyric_height: i32 = 0
+    stage_lyric_rows: Vec<u64> = []
+    stage_lyric_row: u64 = std.u64.MAX
+    stage_word_count: u64 = std.u64.MAX
+    stage_scroll_tick: u32 = 0
+    stage_auto_time: u64 = 0
+    signal_ticket: u64 = 0
+    signal_pending: bool = false
+    signal_retry: u64 = 0
+    signal_key: str = ""
+    signal_start: u64 = 0
+    signal_buffer_ticket: u64 = 0
+    signal_present_ticket: u64 = 0
+    signal_present_at: u64 = 0
+    signal_present_ready: bool = false
+    signal_frames: Vec<SignalFrame> = []
+    stage_identity: str = ""
     media: MediaState = MediaState {}
     media_ready: bool = false
     seeked: bool = false
@@ -41,6 +77,8 @@ priv struct App {
     sort: str = ""
     page_size: u64 = 50
     sidebar_size: u64 = 20
+    sidebar_more: u64 = 0
+    sidebar_pending_covers: Map<str, Vec<u64>> = Map.new()
     sidebar_scroll: u64 = 0
     sidebar_box: u64 = 0
     sidebar_list: u64 = 0
@@ -88,6 +126,7 @@ priv struct App {
     lyrics: Lyrics = Lyrics {}
     lyric_row: u64 = std.u64.MAX
     lyric_ticket: u64 = 0
+    lyric_revision: u64 = 0
     appearance_key: str = "accent"
     cover_style_path: str = ""
     cover_color: str = ""
@@ -103,6 +142,11 @@ priv struct App {
     lyric_scrolling: bool = false
     lyric_scroll_at: u64 = 0
     lyric_loading: bool = false
+    lyric_online_ticket: u64 = 0
+    lyric_auto: bool = false
+    lyric_spotify_auto: bool = false
+    lyric_attempt_ticket: u64 = 0
+    lyric_from_lrclib: bool = false
     lyric_adjust: i64 = 0
     lyric_follow: bool = true
     lyric_widgets: Vec<u64> = []
@@ -250,7 +294,7 @@ priv fn heading(route: Route) -> str {
 }
 
 priv fn art_path(mut app: App, bus: Bus, item: Track, full: bool) -> str {
-    if item.cover.starts_with("/") { return item.cover.clone() }
+    if local_path(item.cover) { return item.cover.clone() }
     let url = if item.cover.is_empty() && full && is_file(item) { item.uri.clone() } else { item.cover.clone() }
     if url.is_empty() { return "" }
     if app.cover_paths.lookup(url) is .Some(saved) { return saved }

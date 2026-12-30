@@ -1,0 +1,77 @@
+namespace bloodfy
+
+priv struct DeckOption {
+    id: str
+    title: str
+}
+
+priv fn deck_options() -> [DeckOption; 10] {
+    [
+        DeckOption { id: "previous", title: "Faixa anterior" },
+        DeckOption { id: "next", title: "Próxima faixa" },
+        DeckOption { id: "shuffle", title: "Aleatório" },
+        DeckOption { id: "repeat", title: "Repetição" },
+        DeckOption { id: "favorite", title: "Salvar faixa" },
+        DeckOption { id: "lyrics", title: "Letras" },
+        DeckOption { id: "devices", title: "Dispositivos" },
+        DeckOption { id: "queue", title: "Fila" },
+        DeckOption { id: "mute", title: "Silenciar" },
+        DeckOption { id: "volume", title: "Controle de volume" },
+    ]
+}
+
+priv fn deck_button_enabled(prefs: Preferences, id: str) -> bool {
+    !prefs.deck_hidden.contains(id)
+}
+
+priv fn deck_options_view(parent: u64, ui: Ui, prefs: Preferences) needs { Gtk } {
+    let box = col(parent, 8, "card")
+    let _ = label(box, "Botões do player", "subhead")
+    let columns = row(box, 20, "")
+    Gtk.homogeneous(columns, 1)
+    let transport = col(columns, 5, "")
+    let tools = col(columns, 5, "")
+    let options = deck_options()
+    for i in 0..options.len() {
+        let option = options[i]
+        let check = provide { std.mem.Arena } {
+            Gtk.check_button(std.ffi.CStr.from_str(option.title) ?? c"")
+        }
+        Gtk.check_active(check, flag(deck_button_enabled(prefs, option.id)))
+        listen(check, ui.queue, c"toggled", "deck-button:${option.id}")
+        Gtk.append(if i < 5 { transport } else { tools }, check)
+    }
+    let full = Gtk.check_button(c"Tela cheia")
+    Gtk.check_active(full, flag(deck_button_enabled(prefs, "fullscreen")))
+    listen(full, ui.queue, c"toggled", "deck-button:fullscreen")
+    Gtk.append(tools, full)
+}
+
+priv fn toggle_deck_button(mut app: App, id: str) needs { Gtk } {
+    let valid = id == "fullscreen"
+    for option in deck_options() {
+        if option.id == id { valid = true
+            break }
+    }
+    if !valid { return }
+    let hidden = app.session.preferences.deck_hidden.clone()
+    if hidden.contains(id) {
+        app.session.preferences.deck_hidden = hidden.filter { item => item != id }
+    } else {
+        app.session.preferences.deck_hidden.push(id.clone())
+    }
+    app.save_session = true
+    adjust_ui(app)
+}
+
+test "desk controls stay visible for existing profiles and can be hidden independently" {
+    let prefs = std.json.decode<Preferences>(r#"{"volume":42}"#) ?? Preferences {}
+    assert deck_button_enabled(prefs, "lyrics")
+    assert deck_button_enabled(prefs, "fullscreen")
+    let altered = Preferences { deck_hidden: ["lyrics", "mute"] }
+    let restored = std.json.decode<Preferences>(std.json.encode(altered)) ?? Preferences {}
+    assert !deck_button_enabled(restored, "lyrics")
+    assert !deck_button_enabled(restored, "mute")
+    assert deck_button_enabled(restored, "queue")
+    assert deck_button_enabled(restored, "fullscreen")
+}

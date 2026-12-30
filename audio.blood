@@ -85,7 +85,7 @@ priv fn seconds_from_ms(ms: u64) -> str {
 }
 
 priv fn audio_play(h: u64, path: str, position: u64, paused: bool) -> bool needs { Audio } {
-    if h == 0 || !path.starts_with("/") || !supported_file(path) { return false }
+    if h == 0 || !local_path(path) || !supported_file(path) { return false }
     provide { std.mem.Arena } {
         let file = std.ffi.CStr.from_str(path) ?? c""
         let start = std.ffi.CStr.from_str("start=${seconds_from_ms(position)}") ?? c"start=0"

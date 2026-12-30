@@ -1,0 +1,328 @@
+namespace bloodfy
+
+priv fn motion_amount(prefs: Preferences) -> f64 needs { Gtk } {
+    let allowed: [i32; 1] = [1]
+    let settings = Gtk.settings()
+    if settings != 0 {
+        Gtk.get_switch(settings, c"gtk-enable-animations", mut allowed, 0)
+        if allowed[0] != 0 && Gtk.minor_version() >= 22 {
+            let reduced: [i32; 1] = [0]
+            Gtk.get_switch(settings, c"gtk-interface-reduced-motion", mut reduced, 0)
+            if reduced[0] != 0 { return 0.0 }
+        }
+    }
+    if prefs.motion_ms == 0 || allowed[0] == 0 { 0.0 } else { std.num.min(prefs.motion_strength, 100).to_f64() / 100.0 }
+}
+
+@derive(Copy)
+priv struct Fullscreen {
+    page: u64
+    color_provider: u64
+    info: u64
+    cover: u64
+    title: u64
+    artist: u64
+    scroll: u64
+    sheet: u64
+    footer: u64
+    footer_revealer: u64
+    previous: u64
+    play: u64
+    next: u64
+    progress: u64
+    elapsed: u64
+    duration: u64
+    volume_revealer: u64
+    volume_panel: u64
+    volume: u64
+    volume_label: u64
+    mute: u64
+}
+
+priv fn create_fullscreen(window: u64, queue: u64) -> Fullscreen needs { Gtk } {
+    let page = Gtk.overlay()
+    Gtk.add_class(page, c"stage-page")
+    let backdrop = col(0, 0, "stage-backdrop")
+    Gtk.overlay_child(page, backdrop)
+    let color_provider = Gtk.provider()
+    // The backdrop style context holds a reference to this provider.
+    Gtk.local_css(Gtk.style_context(backdrop), color_provider, 601)
+    Gtk.unref_object(color_provider)
+
+    let panel = row(0, 0, "stage-panel")
+    Gtk.overlay_add(page, panel)
+    let info = col(panel, 9, "stage-info")
+    Gtk.valign(info, 3)
+    let cover = row(info, 0, "stage-cover")
+    Gtk.align(cover, 3)
+    let title = label(info, "", "stage-title")
+    let artist = label(info, "", "stage-album")
+    for widget in [title, artist] {
+        Gtk.align(widget, 3)
+        Gtk.max_chars(widget, 23)
+        Gtk.ellipsize(widget, 3)
+    }
+
+    let scroll = Gtk.scroll()
+    Gtk.add_class(scroll, c"stage-scroll")
+    Gtk.expand(scroll, 1)
+    Gtk.grow(scroll, 1)
+    let sheet = col(0, 8, "stage-sheet")
+    Gtk.scrolled(scroll, sheet)
+    Gtk.append(panel, scroll)
+    Gtk.show(scroll, 0)
+
+    let footer_revealer = Gtk.revealer()
+    Gtk.valign(footer_revealer, 2)
+    Gtk.revealer_transition(footer_revealer, 1)
+    Gtk.overlay_add(page, footer_revealer)
+    let footer = col(0, 5, "stage-footer")
+    Gtk.revealer_child(footer_revealer, footer)
+    let progress = Gtk.slider(0, 0.0, 10000.0, 1.0)
+    Gtk.add_class(progress, c"stage-progress")
+    Gtk.accessible_label(progress, 4, c"Posição da música", -1)
+    listen(progress, queue, c"value-changed", "stage-seek")
+    Gtk.focus_on_click(progress, 0)
+    Gtk.append(footer, progress)
+    let times = row(footer, 8, "")
+    let elapsed = label(times, "0:00", "stage-time")
+    let _ = spacer(times)
+    let duration = label(times, "0:00", "stage-time")
+    let transport = row(footer, 16, "stage-transport")
+    Gtk.align(transport, 3)
+    let previous = icon_button(transport, queue, "media-skip-backward", "Anterior", "previous", "stage-button")
+    let play = icon_button(transport, queue, "media-playback-start", "Tocar ou pausar", "toggle", "stage-play")
+    Gtk.pixels(Gtk.first(play), 25)
+    let next = icon_button(transport, queue, "media-skip-forward", "Próxima", "next", "stage-button")
+
+    for button in [previous, play, next] { Gtk.focus_on_click(button, 0) }
+    Gtk.accessible_label(previous, 4, c"Faixa anterior", -1)
+    Gtk.accessible_label(play, 4, c"Tocar ou pausar", -1)
+    Gtk.accessible_label(next, 4, c"Próxima faixa", -1)
+
+    let edge = col(0, 0, "stage-volume-edge")
+    Gtk.align(edge, 1)
+    Gtk.valign(edge, 3)
+    Gtk.overlay_add(page, edge)
+    let volume_revealer = Gtk.revealer()
+    Gtk.revealer_transition(volume_revealer, 2)
+    Gtk.append(edge, volume_revealer)
+    let volume_panel = col(0, 8, "stage-volume")
+    Gtk.valign(volume_panel, 3)
+    Gtk.revealer_child(volume_revealer, volume_panel)
+    let volume_label = label(volume_panel, "0%", "stage-volume-value")
+    Gtk.align(volume_label, 3)
+    let volume = Gtk.slider(1, 0.0, 100.0, 1.0)
+    Gtk.invert(volume, 1)
+    Gtk.range_increments(volume, 2.0, 8.0)
+    Gtk.align(volume, 3)
+    Gtk.add_class(volume, c"stage-volume-scale")
+    Gtk.accessible_label(volume, 4, c"Volume", -1)
+    Gtk.focus_on_click(volume, 0)
+    Gtk.append(volume_panel, volume)
+    listen(volume, queue, c"value-changed", "stage-volume")
+    let mute = icon_button(volume_panel, queue, "audio-volume-high", "Silenciar ou restaurar", "mute", "stage-volume-mute")
+    Gtk.align(mute, 3)
+    Gtk.focus_on_click(mute, 0)
+    Gtk.accessible_label(mute, 4, c"Silenciar ou restaurar o volume", -1)
+
+    stage_motion(page, queue)
+    let keys = Gtk.keyboard()
+    Gtk.phase(keys, 1)
+    let _ = Gtk.connect(keys, c"key-pressed", Gtk.stage_key_fn().raw(), queue, 0, 0)
+    Gtk.controller(window, keys)
+
+    Fullscreen { page, color_provider, info, cover, title, artist, scroll, sheet, footer, footer_revealer,
+        previous, play, next, progress, elapsed, duration, volume_revealer,
+        volume_panel, volume, volume_label, mute }
+}
+
+@c_fn("bf_stage_pointer")
+priv fn stage_pointer(_motion: u64, x: f64, y: f64, queue: u64) {
+    provide { Gtk } {
+        let horizontal = x.to_i32()
+        let vertical = y.to_i32()
+        send_event(queue, "stage-pointer:$horizontal:$vertical")
+    }
+}
+
+@c_fn("bf_stage_pointer_out")
+priv fn stage_pointer_out(_motion: u64, queue: u64) {
+    provide { Gtk } { send_event(queue, "stage-pointer-out") }
+}
+
+@c_fn("bf_stage_key")
+priv fn stage_key(controller: u64, key: u32, _code: u32, modifiers: u32, queue: u64) -> i32 {
+    provide { Gtk } {
+        // A hidden transport may leave the fullscreen window without a focus child.
+        if Gtk.is_fullscreen(Gtk.controller_widget(controller)) == 0 { return 0 }
+        if Gtk.key_lower(key) == 118 && modifiers & 12 == 0 {
+            send_event(queue, "stage-volume-focus")
+            return 1
+        }
+        if key == 65289 || key == 65056 {
+            send_event(queue, if key == 65056 || modifiers & 1 != 0 { "stage-traverse:back" } else { "stage-traverse" })
+            return 1
+        }
+        send_event(queue, "stage-activity")
+        0
+    }
+}
+
+priv fn stage_motion(widget: u64, queue: u64) needs { Gtk } {
+    let controller = Gtk.motion_controller()
+    Gtk.phase(controller, 1)
+    let _ = Gtk.connect(controller, c"enter", Gtk.stage_pointer_fn().raw(), queue, 0, 0)
+    let _ = Gtk.connect(controller, c"leave", Gtk.stage_pointer_out_fn().raw(), queue, 0, 0)
+    let _ = Gtk.connect(controller, c"motion", Gtk.stage_pointer_fn().raw(), queue, 0, 0)
+    Gtk.controller(widget, controller)
+}
+
+priv fn stage_volume_delay(source: Source) -> u64 { if source == .Local { 32 } else { 96 } }
+
+priv fn stage_control_state(mut app: App, now: u64) needs { Gtk } {
+    let ui = app.ui.stage
+    let motion = motion_amount(app.session.preferences)
+    mark(ui.page, c"stage-reduced", motion == 0.0)
+    let focus = Gtk.window_focus(app.ui.window)
+    let keyboard_focus = app.stage_keyboard && focus != 0
+    let footer = now < app.stage_activity + 3200 || app.seek_at != 0 ||
+        keyboard_focus && Gtk.ancestor(focus, ui.footer) != 0
+    let duration = if motion > 0.0 { std.num.min(300, app.session.preferences.motion_ms).to_u32() } else { 0 }
+    Gtk.revealer_duration(ui.footer_revealer, duration)
+    Gtk.revealer_show(ui.footer_revealer, flag(footer))
+    let center = Gtk.height(ui.page) / 2
+    let edge = if app.stage_volume_visible { 82 } else { 26 }
+    let near_edge = app.stage_pointer_x >= 0 && app.stage_pointer_x < edge &&
+        app.stage_pointer_y >= center - 124 && app.stage_pointer_y <= center + 124
+    let volume = near_edge || now < app.stage_volume_until || app.stage_volume_at != 0 ||
+        keyboard_focus && Gtk.ancestor(focus, ui.volume_panel) != 0
+    app.stage_volume_visible = volume
+    Gtk.revealer_duration(ui.volume_revealer, std.num.min(duration, 240))
+    Gtk.revealer_show(ui.volume_revealer, flag(volume))
+    if app.stage_tab_direction != 0 { stage_tab(mut app, focus, volume) }
+    if app.stage_volume_focus && volume && Gtk.focus(ui.volume) != 0 {
+        Gtk.window_focus_visible(app.ui.window, 1)
+        app.stage_volume_focus = false
+    }
+    let prefs = app.session.preferences
+    if app.stage_volume_at == 0 { set_slider(ui.volume, prefs.volume.to_f64()) }
+    let value = if app.stage_volume_at == 0 { prefs.volume } else { Gtk.get_value(ui.volume).to_u64() }
+    let muted = app.stage_volume_at == 0 && prefs.muted
+    mark(ui.volume_panel, c"stage-muted", muted)
+    let caption = if muted { "0%" } else { "$value%" }
+    if (Gtk.label_read(ui.volume_label) ?? "") != caption { set_label(ui.volume_label, caption) }
+    let icon = if muted || value == 0 { "audio-volume-muted" } else if value < 50 { "audio-volume-low" } else { "audio-volume-high" }
+    if (Gtk.data(ui.mute, c"bf-volume-icon") ?? "") != icon {
+        set_data(ui.mute, c"bf-volume-icon", icon)
+        set_icon(ui.mute, icon)
+    }
+}
+
+priv fn stage_tab(mut app: App, focus: u64, volume_open: bool) needs { Gtk } {
+    let ui = app.ui.stage
+    let widgets: Vec<u64> = []
+    if Gtk.visible(ui.scroll) != 0 && !app.stage_timed { widgets.push(ui.scroll) }
+    if app.player.track.duration > 0 { widgets.push(ui.progress) }
+    widgets.push(ui.previous)
+    widgets.push(ui.play)
+    widgets.push(ui.next)
+    if volume_open {
+        widgets.push(ui.volume)
+        widgets.push(ui.mute)
+    }
+    let count = widgets.len()
+    let backward = app.stage_tab_direction < 0
+    let target = if backward { count - 1 } else { 0 }
+    for i in 0..count {
+        if widgets[i] == focus {
+            target = if backward { (i + count - 1) % count } else { (i + 1) % count }
+            break
+        }
+    }
+    if Gtk.focus(widgets[target]) != 0 {
+        Gtk.window_focus_visible(app.ui.window, 1)
+        app.stage_tab_direction = 0
+    }
+}
+
+priv fn stage_cover(mut app: App, bus: Bus, narrow: bool, has_lyrics: bool) needs { Gtk, Canvas, Platform, std.Unsafe } {
+    let ui = app.ui.stage
+    let track = app.player.track
+    let path = art_path(mut app, bus, track, true)
+    let size: i32 = if narrow { if has_lyrics { 112 } else { 160 } } else if has_lyrics { 224 } else { 286 }
+    let identity = std.text.join([track.uri.clone(), track.title.clone(), track.artist.clone(), path.clone(), "$size"], "\n")
+    if identity == app.stage_identity { return }
+    app.stage_identity = identity
+    clear_box(ui.cover)
+    if !track.uri.is_empty() { draw_cover(ui.cover, path, size, "plum") }
+    set_label(ui.title, if track.uri.is_empty() { "Nada tocando" } else { title_of(track) })
+    set_label(ui.artist, track.artist)
+    Gtk.show(ui.artist, flag(!track.artist.is_empty()))
+    if path != app.stage_color_path {
+        app.stage_color_path = path.clone()
+        let accent = color_or(cover_accent(path), "var(--bf-stage-accent)")
+        let css = ".stage-backdrop { --bf-stage-album: $accent; }"
+        provide { std.mem.Arena } { Gtk.load_css(ui.color_provider, std.ffi.CStr.from_str(css) ?? c"") }
+    }
+    app.stage_cover_phase = !app.stage_cover_phase
+    mark(ui.info, c"stage-arrive-a", app.stage_cover_phase)
+    mark(ui.info, c"stage-arrive-b", !app.stage_cover_phase)
+}
+
+priv fn refresh_fullscreen(mut app: App, bus: Bus, now: u64) needs { Gtk, Canvas, Audio, Platform, std.Unsafe } {
+    let stage = app.ui.stage
+    let active = Gtk.is_fullscreen(app.ui.window) != 0
+    if active != app.stage_active {
+        app.stage_active = active
+        Gtk.stack_select(app.ui.stack, if active { stage.page } else { app.ui.shell })
+        if active {
+            Gtk.set_focus(app.ui.window, 0)
+            app.stage_activity = now
+            app.stage_keyboard = false
+            app.stage_tab_direction = 0
+            app.stage_volume_until = 0
+            app.stage_volume_visible = false
+            app.stage_pointer_x = -1
+            app.stage_frame = 0
+        } else {
+            update_stage_lyrics(mut app, false, false)
+            Gtk.revealer_show(stage.footer_revealer, 0)
+            Gtk.revealer_show(stage.volume_revealer, 0)
+            app.stage_volume_focus = false
+            return
+        }
+    }
+    if !active { return }
+    stage_control_state(mut app, now)
+
+    if now < app.stage_frame + 32 && app.stage_lyric_revision == app.lyric_revision && !app.seeked { return }
+    app.stage_frame = now
+    let narrow = Gtk.width(stage.page) < 1360 || Gtk.height(stage.page) < 760
+    mark(stage.page, c"stage-narrow", narrow)
+    let has_lyrics = app.lyric_uri == app.player.track.uri && !app.lyrics.instrumental && !app.lyrics.lines.is_empty()
+    let reserve = !has_lyrics && app.lyric_loading && (app.stage_lyric_present || app.stage_lyric_pending)
+    update_stage_lyrics(mut app, has_lyrics, reserve)
+    stage_cover(mut app, bus, narrow, has_lyrics || reserve)
+
+    let length = app.player.track.duration
+    let position = current_time(app)
+    let lyric_position = if app.stage_timed && app.source == .Local && app.loaded && app.seek_at == 0 {
+        let sample = audio_get(app.audio, c"time-pos")
+        if sample.is_empty() { position } else { ms_from_seconds(sample) }
+    } else { position }
+    paint_stage_lyrics(mut app, lyric_position)
+    let playing = if app.player.playing { "play" } else { "pause" }
+    if (Gtk.data(stage.play, c"bf-stage-state") ?? "") != playing {
+        set_data(stage.play, c"bf-stage-state", playing)
+        set_icon(stage.play, if app.player.playing { "media-playback-pause" } else { "media-playback-start" })
+    }
+    if app.seek_at == 0 {
+        Gtk.sensitive(stage.progress, flag(length > 0))
+        set_slider(stage.progress, if length > 0 { 10000.0 * position.to_f64() / length.to_f64() } else { 0.0 })
+        let elapsed = duration_text(position)
+        let duration = duration_text(length)
+        if (Gtk.label_read(stage.elapsed) ?? "") != elapsed { set_label(stage.elapsed, elapsed) }
+        if (Gtk.label_read(stage.duration) ?? "") != duration { set_label(stage.duration, duration) }
+    }
+}

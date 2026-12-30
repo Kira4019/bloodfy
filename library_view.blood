@@ -7,7 +7,13 @@ priv fn nav_with_cover(mut app: App, bus: Bus, parent: u64, name: str, title: st
         let _ = icon(content, name, 16)
     } else {
         let artwork = col(content, 0, "nav-artwork")
-        draw_cover(artwork, art_path(mut app, bus, Track { cover: cover.clone() }, false), 26, "plum")
+        let path = art_path(mut app, bus, Track { cover: cover.clone() }, false)
+        draw_cover(artwork, path, 26, "plum")
+        if path.is_empty() && parent == app.sidebar_list {
+            let widgets: Vec<u64> = app.sidebar_pending_covers.lookup(cover) ?? []
+            widgets.push(artwork)
+            app.sidebar_pending_covers.insert(cover.clone(), widgets)
+        }
     }
     let _ = line(content, title, "")
     Gtk.child(item, content)
@@ -25,7 +31,7 @@ priv fn nav(parent: u64, ui: Ui, name: str, title: str, action: str, selected: b
     tooltip(item, title)
 }
 
-priv fn links(mut app: App, bus: Bus, parent: u64) needs { Gtk, Canvas, Platform } {
+priv fn links(app: App, parent: u64) needs { Gtk } {
     let ui = app.ui
     let current = app.route.page.clone()
     nav(parent, ui, "go-home", "Início", "page:home", current == "home")
@@ -48,22 +54,39 @@ priv fn links(mut app: App, bus: Bus, parent: u64) needs { Gtk, Canvas, Platform
     if app.library.lists.is_empty() && app.playlists.is_empty() {
         nav(parent, ui, "list-add", "Criar playlist", "page:new-list", current == "new-list")
     }
-    let visible_local = std.num.min(app.library.lists.len(), app.sidebar_size)
-    for i in 0..visible_local {
-        nav(parent, ui, "audio-x-generic", app.library.lists[i].name, "list:$i", current == "list" && app.route.list == i)
+}
+
+priv fn append_sidebar_playlists(mut app: App, bus: Bus, start: u64, total: u64) needs { Gtk, Canvas, Platform } {
+    let parent = app.sidebar_list
+    if app.sidebar_more != 0 {
+        Gtk.remove(parent, app.sidebar_more)
+        app.sidebar_more = 0
     }
-    let visible_remote = std.num.min(app.playlists.len(), app.sidebar_size - visible_local)
-    for i in 0..visible_remote {
-        nav_with_cover(mut app, bus, parent, "media-playlist-consecutive", app.playlists[i].title, app.playlists[i].cover, "online-list:$i",
-            current == "detail" && app.route.value == app.playlists[i].uri)
+    draw_playlist_links(mut app, bus, parent, start)
+    if app.sidebar_size < total {
+        app.sidebar_more = label(parent, "Role para carregar mais playlists", "detail sidebar-more")
     }
-    if visible_local + visible_remote < app.library.lists.len() + app.playlists.len() {
-        let _ = label(parent, "Role para carregar mais playlists", "detail sidebar-more")
+}
+
+priv fn draw_playlist_links(mut app: App, bus: Bus, parent: u64, start: u64) needs { Gtk, Canvas, Platform } {
+    let current = app.route.page.clone()
+    let local_count = app.library.lists.len()
+    for index in start..app.sidebar_size {
+        if index < local_count {
+            nav(parent, app.ui, "audio-x-generic", app.library.lists[index].name, "list:$index", current == "list" && app.route.list == index)
+        } else {
+            let i = index - local_count
+            nav_with_cover(mut app, bus, parent, "media-playlist-consecutive", app.playlists[i].title, app.playlists[i].cover, "online-list:$i",
+                current == "detail" && app.route.value == app.playlists[i].uri)
+        }
     }
+
 }
 
 priv fn draw_sidebar(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
     let side = app.ui.sidebar
+    app.sidebar_pending_covers = Map.new()
+    app.sidebar_more = 0
     clear_box(side)
     let scroll = Gtk.scroll()
     Gtk.policy(scroll, 2, 1)
@@ -76,7 +99,8 @@ priv fn draw_sidebar(mut app: App, bus: Bus) needs { Gtk, Canvas, Platform } {
     app.sidebar_list = contents
     let total = app.library.lists.len() + app.playlists.len()
     app.sidebar_size = std.num.min(total, std.num.max(20, app.sidebar_size))
-    links(mut app, bus, contents)
+    links(app, contents)
+    append_sidebar_playlists(mut app, bus, 0, total)
     let footer = col(side, 3, "nav-footer")
     nav(footer, app.ui, "audio-headphones", "Dispositivos", "page:devices", app.route.page == "devices")
     nav(footer, app.ui, "preferences-system", "Preferências", "page:settings", app.route.page == "settings")

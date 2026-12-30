@@ -1,6 +1,35 @@
 namespace bloodfy
 
+shareable extern service VisualMath {
+    fn sin(value: f64) -> f64 = "sin"
+    fn cos(value: f64) -> f64 = "cos"
+    fn exp(value: f64) -> f64 = "exp"
+    fn log10(value: f64) -> f64 = "log10"
+}
+
 extern service Canvas {
+    fn stage_area() -> u64 = "bf_stage_area"
+    fn stage_state(area: u64) -> u64 = "bf_stage_state"
+    @c_symbol("bf_stage_draw") fn stage_draw_cb() -> std.ffi.CFn<fn(u64, u64, i32, i32, u64) -> ()>
+    @c_symbol("bf_stage_tick") fn stage_tick_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    fn tick_on(area: u64, callback: u64, data: u64, destroy: u64) -> u32 = "gtk_widget_add_tick_callback"
+    fn tick_off(area: u64, id: u32) = "gtk_widget_remove_tick_callback"
+    fn frame_refresh(clock: u64, time: i64, @ptr mut interval: [i64], @ptr mut presentation: [i64]) = "gdk_frame_clock_get_refresh_info"
+    fn frame_time(clock: u64) -> i64 = "gdk_frame_clock_get_frame_time"
+    fn repaint(area: u64) = "gtk_widget_queue_draw"
+    fn source_pixbuf(cr: u64, pixbuf: u64, x: f64, y: f64) = "gdk_cairo_set_source_pixbuf"
+    fn paint(cr: u64) = "cairo_paint"
+    fn paint_alpha(cr: u64, alpha: f64) = "cairo_paint_with_alpha"
+    fn push_group(cr: u64) = "cairo_push_group"
+    fn pop_group(cr: u64) = "cairo_pop_group_to_source"
+    fn rect(cr: u64, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn clip(cr: u64) = "cairo_clip"
+    fn pattern(cr: u64, pattern: u64) = "cairo_set_source"
+    fn gradient(x0: f64, y0: f64, x1: f64, y1: f64) -> u64 = "cairo_pattern_create_linear"
+    fn radial(x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64) -> u64 = "cairo_pattern_create_radial"
+    fn stop(pattern: u64, at: f64, r: f64, g: f64, b: f64, a: f64) = "cairo_pattern_add_color_stop_rgba"
+    fn drop_pattern(pattern: u64) = "cairo_pattern_destroy"
+    fn scale_pixbuf(pixbuf: u64, width: i32, height: i32, interpolation: i32) -> u64 = "gdk_pixbuf_scale_simple"
     fn area() -> u64 = "gtk_drawing_area_new"
     fn draw(area: u64, callback: u64, data: u64, notify: u64) = "gtk_drawing_area_set_draw_func"
     @c_symbol("bf_draw") fn callback() -> std.ffi.CFn<fn(u64, u64, i32, i32, u64) -> ()>
@@ -130,7 +159,7 @@ priv fn cache_cover(paths: Paths, source: str) -> bool needs { std.sys.Fs, std.s
     let result = if image_origin(source) {
         command_output("curl", ["-q", "--silent", "--fail", "--globoff", "--proto", "=https",
             "--max-time", "9", "--max-filesize", "6291456", "--output", temp.clone(), source.clone()], 10500)
-    } else if source.starts_with("/") && supported_file(source) {
+    } else if local_path(source) && supported_file(source) {
         // Read only the embedded artwork stream. No network protocols are enabled.
         command_output("ffmpeg", ["-nostdin", "-loglevel", "error", "-y", "-protocol_whitelist", "file",
             "-i", source.clone(), "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=480:480:force_original_aspect_ratio=decrease",
@@ -146,6 +175,12 @@ priv fn cache_cover(paths: Paths, source: str) -> bool needs { std.sys.Fs, std.s
 priv fn art_worker(bus: Bus, paths: Paths) needs { std.sys.Fs, std.sys.Process, Platform } {
     while !bus.closing.load(.Acquire) {
         let job = bus.art.recv() catch { std.sync.ChannelClosed { .. } => { break } }
+        if job.kind == "lyrics-online" {
+            let lookup = std.json.decode<LyricLookup>(job.body) ?? LyricLookup {}
+            let lyric = fetch_online_lyrics(lookup)
+            publish_reply(bus, Reply { kind: job.kind.clone(), key: job.path, ticket: job.ticket, lyrics: lyric })
+            continue
+        }
         if job.kind == "css-download" {
             let text = download_theme_css(job.path)
             publish_reply(bus, Reply { kind: job.kind.clone(), key: job.path.clone(), text })
@@ -166,7 +201,7 @@ priv struct CoverSwatch {
 }
 
 priv fn cover_accent(path: str) -> str needs { Canvas, Platform, std.Unsafe } {
-    if !path.starts_with("/") { return "" }
+    if !local_path(path) { return "" }
     provide { std.mem.Arena } {
         let file = std.ffi.CStr.from_str(path) ?? c""
         let pixbuf = Canvas.pixbuf(file, 32, 32, 1, 0)
@@ -191,11 +226,13 @@ priv fn cover_accent(path: str) -> str needs { Canvas, Platform, std.Unsafe } {
                 let r = data.read_at(at).to_u64()
                 let g = data.read_at(at + 1).to_u64()
                 let b = data.read_at(at + 2).to_u64()
-                let chroma = std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
-                let lightness = (299 * r + 587 * g + 114 * b) / 1000
-                if chroma < 36 || lightness < 38 || lightness > 225 { continue }
-                let i = (r / 64) * 16 + (g / 64) * 4 + (b / 64)
-                let weight = 1 + chroma / 32
+                let lab = perceptual_color(r, g, b)
+                let chroma = lab.a * lab.a + lab.b * lab.b
+                if chroma < 0.0036 || lab.lightness < 0.33 || lab.lightness > 0.91 { continue }
+                let a = std.num.clamp((lab.a + 0.32) / 0.08, 0.0, 7.0).to_u64()
+                let b_bin = std.num.clamp((lab.b + 0.32) / 0.08, 0.0, 7.0).to_u64()
+                let i = a * 8 + b_bin
+                let weight = 1 + (chroma * 110.0).to_u64()
                 buckets[i].weight += weight
                 buckets[i].red += weight * r
                 buckets[i].green += weight * g
@@ -228,7 +265,7 @@ priv fn draw_cover(parent: u64, path: str, size: i32, fallback: str) needs { Gtk
     Gtk.expand(frame, 0)
     Gtk.valign(frame, 3)
     Gtk.align(frame, 3)
-    if path.starts_with("/") {
+    if local_path(path) {
         provide { std.mem.Arena } {
             let file = std.ffi.CStr.from_str(path) ?? c""
             let pixbuf = Canvas.pixbuf(file, size, size, 1, 0)

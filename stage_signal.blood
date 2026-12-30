@@ -1,0 +1,179 @@
+namespace bloodfy
+
+@repr(C)
+@derive(Copy)
+priv struct SignalFrame {
+    bands: [f64; 16] = [0.0; 16]
+    left: [f64; 64] = [0.0; 64]
+    right: [f64; 64] = [0.0; 64]
+}
+
+priv const fft_size: u64 = 512
+priv const signal_hop: u64 = 360
+priv const signal_tick_ms: u64 = 30
+priv const signal_window_ms: u64 = 2400
+
+priv fn fft_bands(samples: [f64; 512], window: [f64; 512], cosines: [f64; 256], sines: [f64; 256]) -> [f64; 16] needs { VisualMath } {
+    let real: [f64; 512] = [0.0; 512]
+    let imag: [f64; 512] = [0.0; 512]
+    let index: u64 = 0
+    for i in 0..fft_size {
+        real[index] = samples[i] * window[i]
+        if i + 1 == fft_size { break }
+        let bit = fft_size / 2
+        while index >= bit {
+            index -= bit
+            bit /= 2
+        }
+        index += bit
+    }
+    let length: u64 = 2
+    while length <= fft_size {
+        let half = length / 2
+        let stride = fft_size / length
+        let offset: u64 = 0
+        while offset < fft_size {
+            for j in 0..half {
+                let a = offset + j
+                let b = a + half
+                let phase = j * stride
+                let x = real[b] * cosines[phase] + imag[b] * sines[phase]
+                let y = imag[b] * cosines[phase] - real[b] * sines[phase]
+                real[b] = real[a] - x
+                imag[b] = imag[a] - y
+                real[a] += x
+                imag[a] += y
+            }
+            offset += length
+        }
+        length *= 2
+    }
+    // At 12 kHz these edges span approximately 23 Hz to 6 kHz.
+    let edges: [u64; 17] = [1, 2, 3, 4, 6, 8, 11, 16, 22, 31, 44, 62, 88, 124, 176, 220, 256]
+    let bands: [f64; 16] = [0.0; 16]
+    for band in 0..16 {
+        let peak = 0.0
+        for bin in edges[band]..edges[band + 1] {
+            peak = std.num.max(peak, real[bin] * real[bin] + imag[bin] * imag[bin])
+        }
+        // Log display from -54 to 0 dB, corrected for the Hann window's coherent gain.
+        let power = peak * 16.0 / (fft_size * fft_size).to_f64()
+        if power > 0.000003981 { bands[band] = std.num.clamp((10.0 * VisualMath.log10(power) + 54.0) / 54.0, 0.0, 1.0) }
+    }
+    bands
+}
+
+priv fn pcm_s16(bytes: [u8], i: u64) -> f64 {
+    let raw = bytes[i].to_u64() + bytes[i + 1].to_u64() * 256
+    if raw >= 32768 { (raw.to_f64() - 65536.0) / 32768.0 } else { raw.to_f64() / 32768.0 }
+}
+
+priv fn scan_signal(bytes: [u8]) -> Vec<SignalFrame> needs { VisualMath } {
+    let count = bytes.len() / 4
+    let frames: Vec<SignalFrame> = []
+    if count < fft_size { return frames }
+    let window: [f64; 512] = [0.0; 512]
+    let cosines: [f64; 256] = [0.0; 256]
+    let sines: [f64; 256] = [0.0; 256]
+    for i in 0..fft_size {
+        window[i] = 0.5 - 0.5 * VisualMath.cos(6.28318530718 * i.to_f64() / (fft_size - 1).to_f64())
+    }
+    for i in 0..fft_size / 2 {
+        let phase = 6.28318530718 * i.to_f64() / fft_size.to_f64()
+        cosines[i] = VisualMath.cos(phase)
+        sines[i] = VisualMath.sin(phase)
+    }
+    let start: u64 = 0
+    while start + fft_size <= count {
+        let left: [f64; 512] = [0.0; 512]
+        let right: [f64; 512] = [0.0; 512]
+        let frame = SignalFrame {}
+        for i in 0..fft_size {
+            let offset = (start + i) * 4
+            left[i] = pcm_s16(bytes, offset)
+            right[i] = pcm_s16(bytes, offset + 2)
+        }
+        let l = fft_bands(left, window, cosines, sines)
+        let r = fft_bands(right, window, cosines, sines)
+        for i in 0..16 { frame.bands[i] = std.num.max(l[i], r[i]) }
+        for i in 0..64 {
+            frame.left[i] = left[i]
+            frame.right[i] = right[i]
+        }
+        frames.push(move frame)
+        start += signal_hop
+    }
+    frames
+}
+
+priv fn analyze_local(paths: Paths, job: Job) -> Vec<SignalFrame>
+    needs { std.sys.Fs, std.sys.Process, VisualMath } {
+    if !local_path(job.path) || !supported_file(job.path) { return [] }
+    let file = "${paths.cache}/visual-${job.ticket}.pcm"
+    let args: Vec<str> = ["-nostdin", "-loglevel", "error", "-y", "-protocol_whitelist", "file",
+        "-format_whitelist", "mp3,flac,wav,ogg,mov,aac,aiff,ape,asf,matroska,webm,wv,tta",
+        "-ss", job.body.clone(), "-i", job.path.clone(), "-map", "0:a:0",
+        "-vn", "-sn", "-dn", "-t", seconds_from_ms(signal_window_ms), "-threads", "1",
+        "-ar", "12000", "-ac", "2", "-c:a", "pcm_s16le", "-f", "s16le", "-fs", "117760", file.clone()]
+    defer { let _ = try std.sys.Fs.remove(file) }
+    if command_output("ffmpeg", args, 2000).is_none() { return [] }
+    let pcm = std.sys.Fs.read_regular_bounded(file, 117760) ?? std.bytes.Bytes.new()
+    scan_signal(pcm.view_of())
+}
+
+priv fn signal_worker(bus: Bus, paths: Paths) needs { std.sys.Fs, std.sys.Process, VisualMath, Platform } {
+    while !bus.closing.load(.Acquire) {
+        let job = bus.signal.recv() catch { std.sync.ChannelClosed { .. } => { break } }
+        let frames = analyze_local(paths, job)
+        publish_reply(bus, Reply { kind: "stage-signal", key: job.key, text: job.body, ticket: job.ticket, signal: move frames })
+    }
+}
+
+priv fn stage_signal(mut app: App, bus: Bus, position: u64, wants_signal: bool, now: u64) -> Option<SignalFrame> {
+    let key = app.player.track.uri.clone()
+    if !wants_signal || app.source != .Local || !is_file(app.player.track) || !app.loaded { return .None }
+    if app.signal_key != key {
+        app.signal_key = key.clone()
+        app.signal_frames = []
+        app.signal_retry = 0
+    }
+    let start = app.signal_start
+    let index = if position >= start { (position - start) / signal_tick_ms } else { std.u64.MAX }
+    let ready = index < app.signal_frames.len()
+    let duration = app.player.track.duration
+    let lookahead = ready && app.player.playing && app.signal_frames.len() - index <= 10 &&
+        (duration == 0 || position + 300 < duration)
+    if !app.signal_pending && now >= app.signal_retry && (!ready || lookahead) {
+        let next = if position > 30 { position - 30 } else { 0 }
+        app.signal_ticket += 1
+        app.signal_pending = true
+        let _ = bus.signal.send(Job { kind: "stage-signal", path: key.clone(), key, body: seconds_from_ms(next), ticket: app.signal_ticket })
+    }
+    if ready { .Some(app.signal_frames[index]) } else { .None }
+}
+
+test "FFT local separates two synthetic stereo tones and keeps silence at zero" {
+    provide { VisualMath } {
+        let pcm = std.bytes.Bytes.new()
+        for i in 0..512 {
+            let phase = 6.28318530718 * i.to_f64() / 512.0
+            for bin in [8.0f64, 48.0] {
+                let signed = (16000.0 * VisualMath.sin(phase * bin)).to_i64()
+                let encoded = if signed < 0 { signed + 65536 } else { signed }
+                pcm.push_u16_le(encoded.to_u16())
+            }
+        }
+        let frames = scan_signal(pcm.view_of())
+        assert frames.len() == 1
+        let frame = frames[0]
+        assert frame.bands[5] > 0.7
+        assert frame.bands[10] > 0.7
+        assert frame.bands[13] < 0.001
+        assert frame.left[8] > 0.34 && frame.left[8] < 0.35 && frame.right[8] < -0.48 && frame.right[8] > -0.49
+        let zero: [u8; 2048] = [0; 2048]
+        let silent = scan_signal(zero)
+        assert silent.len() == 1
+        for band in silent[0].bands { assert band == 0.0 }
+        assert scan_signal(zero[0..32]).is_empty()
+    }
+}

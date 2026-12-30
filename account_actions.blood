@@ -19,7 +19,7 @@ priv fn launch_solo(mut app: App, bus: Bus, key: str) {
 }
 
 priv fn scan(mut app: App, bus: Bus, path: str, folder: bool) {
-    if !path.starts_with("/") { return }
+    if !local_path(path) { return }
     app.scanning += 1
     let _ = bus.disk.send(Job { kind: if folder { "folder" } else { "file" }, path: path.clone() })
     if app.route.page != "local" { to_page(mut app, bus, "local") }

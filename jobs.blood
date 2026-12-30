@@ -19,6 +19,7 @@ priv struct Reply {
     player: Playback = Playback {}
     saved: bool = false
     lyrics: Lyrics = Lyrics {}
+    signal: Vec<SignalFrame> = []
 }
 
 priv struct Bus {
@@ -26,6 +27,7 @@ priv struct Bus {
     solo: std.sync.Channel<Job>
     disk: std.sync.Channel<Job>
     art: std.sync.Channel<Job>
+    signal: std.sync.Channel<Job>
     replies: std.sync.Channel<Reply>
     cancel: std.sync.Atomic<bool>
     closing: std.sync.Atomic<bool>
@@ -37,6 +39,7 @@ priv fn open_bus() -> Bus {
         solo: std.sync.Channel.new(0),
         disk: std.sync.Channel.new(0),
         art: std.sync.Channel.new(0),
+        signal: std.sync.Channel.new(1),
         replies: std.sync.Channel.new(0),
         cancel: std.sync.Atomic.new(false),
         closing: std.sync.Atomic.new(false),
@@ -50,14 +53,16 @@ priv fn close_bus(bus: Bus) {
     bus.solo.close()
     bus.disk.close()
     bus.art.close()
+    bus.signal.close()
 }
 
 priv fn release_bus(move bus: Bus) {
-    let Bus { api, solo, disk, art, replies, cancel, closing } = move bus
+    let Bus { api, solo, disk, art, signal, replies, cancel, closing } = move bus
     std.sync.Channel.release(move api)
     std.sync.Channel.release(move solo)
     std.sync.Channel.release(move disk)
     std.sync.Channel.release(move art)
+    std.sync.Channel.release(move signal)
     std.sync.Channel.release(move replies)
     let _ = std.sync.Atomic.into_inner(move cancel)
     let _ = std.sync.Atomic.into_inner(move closing)

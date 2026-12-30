@@ -105,7 +105,9 @@ priv fn sync_lyrics(mut app: App, bus: Bus) {
     if app.lyric_uri == track.uri { return }
     app.lyric_uri = track.uri.clone()
     app.lyrics = Lyrics {}
+    app.lyric_from_lrclib = false
     app.lyric_ticket += 1
+    app.lyric_revision += 1
     app.lyric_adjust = 0
     app.lyric_follow = true
     app.lyric_loading = app.source == .Local && is_file(track)
@@ -154,10 +156,16 @@ priv fn lyrics_page(mut app: App, page: u64, scroll: u64, panel: bool) needs { G
         let _ = icon_button(header, ui.queue, "view-fullscreen", "Tela cheia", "fullscreen", "soft")
     }
     if app.lyric_loading {
-        paragraph(page, "Lendo letra…", "muted")
+        let caption = if app.lyric_online_ticket != 0 && app.lyric_online_ticket == app.lyric_ticket { "Buscando no LRCLIB…" } else { "Lendo letra…" }
+        paragraph(page, caption, "muted")
         return
     }
+    if app.lyric_from_lrclib { paragraph(page, "Fonte: LRCLIB", "secondary") }
     if app.lyrics.lines.is_empty() {
+        if can_find_online_lyrics(app) {
+            let button = action_button(page, ui.queue, "edit-find", "Buscar letra no LRCLIB", "lyrics-online", "soft")
+            tooltip(button, "Envia o título e o artista ao LRCLIB.")
+        }
         if !app.lyrics.error.is_empty() {
             paragraph(page, app.lyrics.error, "muted")
             return
@@ -167,7 +175,9 @@ priv fn lyrics_page(mut app: App, page: u64, scroll: u64, panel: bool) needs { G
             return
         }
         let caption = if app.player.track.uri.is_empty() { "Escolha uma faixa para acompanhar a letra." }
-            else if !is_file(app.player.track) { "Letras disponíveis para arquivos locais." }
+            else if !supports_online_lyrics(app.source, app.player.track) { "Busca de letras indisponível para este item." }
+            else if app.player.track.title.trim().is_empty() || app.player.track.artist.trim().is_empty() { "A busca precisa do título e do artista da faixa." }
+            else if app.source != .Local { "Você pode ativar a busca automática para o Spotify em Preferências." }
             else { "Adicione um .lrc ou .txt ao lado da faixa, ou grave a letra nas tags do áudio." }
         paragraph(page, caption, "muted")
         return

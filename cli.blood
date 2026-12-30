@@ -10,7 +10,11 @@ priv fn cli_answer(window: u64, command: str) -> str needs { Gtk } {
     match command {
         "status" => { return media_state(window).status },
         "title" => { return media_state(window).track.title },
-        "raise" | "play" | "pause" | "toggle" | "stop" | "next" | "previous" | "quit" => {},
+        "raise" | "play" | "pause" | "toggle" | "stop" | "next" | "previous" | "fullscreen" | "quit" => {},
+        _ if command.starts_with("stage-view:") => {
+            let view = command.strip_prefix("stage-view:") ?? ""
+            if view != "auto" && !stage_views().contains(view) { return "invalid" }
+        },
         _ if command.starts_with("external:/") || command.starts_with("external:spotify:") => {},
         _ => { return "invalid" },
     }
@@ -28,15 +32,22 @@ priv fn absolute_argument(arg: str) -> str needs { Platform } {
 }
 
 priv fn application_cli(paths: Paths, args: Vec<str>) -> u8
-    needs { Gtk, Canvas, DBus, Audio, Platform, Tags, Loopback, std.Unsafe, std.sys.Stdio,
+    needs { Gtk, Canvas, VisualMath, DBus, Audio, Platform, Tags, Loopback, std.Unsafe, std.sys.Stdio,
             std.sys.Process, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     let first = if args.is_empty() { "" } else { args[0].clone() }
     if first == "--help" || first == "help" {
-        let _ = try std.sys.Stdio.write_out("Uso: bloodfy [gui] [--safe-theme] [ARQUIVO, PASTA ou URI…]\n     bloodfy status|title|play|pause|toggle|stop|next|previous|quit\n")
+        let _ = try std.sys.Stdio.write_out("Uso: bloodfy [gui] [--safe-theme] [ARQUIVO, PASTA ou URI…]\n     bloodfy status|title|play|pause|toggle|stop|next|previous|fullscreen|quit\n     bloodfy visualizer cinema|spectrum|waveform|ambient|artwork|minimal|auto\n")
         return 0
     }
+    if first == "visualizer" && args.len() == 2 {
+        let view = args[1].clone()
+        if view != "auto" && !stage_views().contains(view) { return 2 }
+        if (cli_call("stage-view:$view") ?? "") == "ok" { return 0 }
+        std.sys.Stdio.eprintln("O Bloodfy não está respondendo na sessão gráfica.")
+        return 1
+    }
     match first {
-        "status" | "title" | "play" | "pause" | "toggle" | "stop" | "next" | "previous" | "quit" if args.len() == 1 => {
+        "status" | "title" | "play" | "pause" | "toggle" | "stop" | "next" | "previous" | "fullscreen" | "quit" if args.len() == 1 => {
             let .Some(answer) = cli_call(first) else {
                 std.sys.Stdio.eprintln("O Bloodfy não está respondendo na sessão gráfica.")
                 return 1

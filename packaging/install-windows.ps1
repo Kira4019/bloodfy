@@ -1,6 +1,6 @@
 # Bloodfy for Windows via Ubuntu 26.04 on WSL 2.
 $ErrorActionPreference = 'Stop'
-$version = '0.2.1'
+$version = '1.0.0'
 $distro = 'Ubuntu-26.04'
 $asset = "bloodfy_${version}_amd64.deb"
 $release = "https://github.com/Kira4019/bloodfy/releases/download/v$version"

@@ -22,7 +22,7 @@ priv fn contrast_text(color: str) -> str {
         let channel = (i - 1) / 2
         channels[channel] = channels[channel] * 16 + digit.to_u64()
     }
-    if 299 * channels[0] + 587 * channels[1] + 114 * channels[2] >= 142000 { "#101116" } else { "#ffffff" }
+    accent_ink(channels[0], channels[1], channels[2])
 }
 
 priv fn panel_opacity(prefs: Preferences) -> u64 {
@@ -48,10 +48,11 @@ priv fn appearance(prefs: Preferences, cover: str) -> str {
     let fallback = match prefs.accent {
         "jade" => if prefs.theme == "ivory" || prefs.theme == "light" { "#097952" } else { "#61e4ad" },
         "violet" => if prefs.theme == "ivory" || prefs.theme == "light" { "#7445ce" } else { "#b896fa" },
-        "ruby" if prefs.theme == "light" => "#c8294c",
+        "ruby" if prefs.theme == "light" || prefs.theme == "ivory" => "#c8294c",
         _ => palette[6].clone(),
     }
     let accent = color_or(prefs.accent_hex, if adaptive_theme(prefs) { color_or(cover, fallback) } else { fallback })
+    let stage_accent = if prefs.accent == "ruby" && prefs.accent_hex.is_empty() { "#ff5976" } else { accent.clone() }
     let base = color_or(prefs.background_hex, palette[0])
     let panel = color_or(prefs.panel_hex, palette[1])
     let text = color_or(prefs.text_hex, palette[4])
@@ -65,9 +66,13 @@ priv fn appearance(prefs: Preferences, cover: str) -> str {
     let alpha = 100 - std.num.min(prefs.motion_strength, 100) * 35 / 100
     let fade = if alpha == 100 { "1" } else { "0.$alpha" }
     let ink = contrast_text(accent)
+    let stage_ink = contrast_text(stage_accent)
     let css = """
         .bloodfy {
           --bf-accent: $accent;
+          --bf-stage-accent: $stage_accent;
+          --bf-stage-ink: $stage_ink;
+          --bf-stage-base: $base;
           --bf-accent-text: $ink;
           --bf-background: color-mix(in srgb, $base ${opacity}%, transparent);
           --bf-panel: color-mix(in srgb, $panel ${opacity}%, transparent);
@@ -76,6 +81,7 @@ priv fn appearance(prefs: Preferences, cover: str) -> str {
           --bf-text: $text;
           --bf-muted: ${palette[5]};
           --bf-radius: ${radius}px;
+          --bf-font-size: ${size}px;
           --bf-pad: ${padding}px;
           --bf-stroke: ${stroke}px;
           --bf-motion: ${duration}ms;
@@ -209,6 +215,105 @@ priv fn appearance(prefs: Preferences, cover: str) -> str {
         .bloodfy .nav-footer { padding-top: 6px; border-top: var(--bf-stroke) solid var(--bf-border); }
         .bloodfy scrollbar slider { background: var(--bf-muted); min-width: 5px; }
         .bloodfy paned > separator { min-width: 7px; background: transparent; }
+        .bloodfy .stage-backdrop {
+          background-color: var(--bf-stage-base);
+          transition: background-image var(--bf-motion) ease-out;
+          background-image:
+            radial-gradient(ellipse at 22% 38%, color-mix(in srgb, var(--bf-stage-album, var(--bf-stage-accent)) 19%, transparent), transparent 68%),
+            linear-gradient(160deg, color-mix(in srgb, var(--bf-stage-base) 89%, var(--bf-raised)), var(--bf-stage-base) 72%);
+        }
+        .bloodfy .stage-panel { padding: 44px 155px 135px; color: var(--bf-text); }
+        .bloodfy .stage-narrow .stage-panel { padding: 18px 56px 124px; }
+        .bloodfy .stage-with-lyrics .stage-info { margin-right: 118px; }
+        .bloodfy .stage-narrow.stage-with-lyrics .stage-info { margin-right: 36px; }
+        .bloodfy .stage-cover { margin-bottom: 12px; }
+        .bloodfy .stage-cover .cover { border-radius: calc(var(--bf-radius) + 4px); box-shadow: 0 16px 38px #0005; }
+        .bloodfy .stage-title { font-size: calc(var(--bf-font-size) * 1.65); font-weight: 760; letter-spacing: -0.025em; }
+        .bloodfy .stage-album { color: var(--bf-muted); font-size: calc(var(--bf-font-size) * 1.13); }
+        .bloodfy .stage-sheet { padding: 2px 14px; }
+        .bloodfy .stage-verse, .bloodfy .stage-plain {
+          font-size: calc(var(--bf-font-size) * 3.55);
+          font-weight: 750;
+          letter-spacing: -0.029em;
+          line-height: 1.13;
+        }
+        .bloodfy .stage-verse {
+          color: color-mix(in srgb, var(--bf-text) 38%, var(--bf-stage-base));
+          transform: scale(0.79);
+          transform-origin: left center;
+          transition: transform var(--bf-motion) ease-out, color var(--bf-motion) ease-out;
+        }
+        .bloodfy .stage-narrow .stage-verse { font-size: calc(var(--bf-font-size) * 2.22); }
+        .bloodfy .stage-verse.stage-neighbor {
+          color: color-mix(in srgb, var(--bf-text) 66%, var(--bf-stage-base));
+        }
+        .bloodfy .stage-verse.stage-singing {
+          color: var(--bf-text);
+          transform: scale(1);
+          text-shadow: 0 0 15px color-mix(in srgb, var(--bf-stage-accent) 25%, transparent);
+        }
+        .bloodfy .stage-plain { font-size: calc(var(--bf-font-size) * 1.85); letter-spacing: -0.02em; line-height: 1.35; }
+        .bloodfy .stage-narrow .stage-plain { font-size: calc(var(--bf-font-size) * 1.45); }
+        .bloodfy .stage-footer {
+          margin: 0 360px 20px;
+        }
+        .bloodfy .stage-narrow .stage-footer { margin: 0 92px 12px; }
+        .bloodfy .stage-time {
+          font-variant-numeric: tabular-nums;
+          font-size: calc(var(--bf-font-size) * 0.91);
+          color: var(--bf-muted);
+        }
+        .bloodfy .stage-progress { padding: 5px 0; }
+        .bloodfy .stage-progress trough, .bloodfy .stage-progress highlight { min-height: 4px; border-radius: 10px; }
+        .bloodfy .stage-progress trough { background: color-mix(in srgb, var(--bf-text) 19%, transparent); }
+        .bloodfy .stage-progress highlight { background: var(--bf-stage-accent); }
+        .bloodfy .stage-progress slider {
+          min-width: 12px; min-height: 12px; border-radius: 12px;
+          background: var(--bf-text); border: 0;
+        }
+        .bloodfy button.stage-button, .bloodfy button.stage-volume-mute {
+          border: 0; border-radius: 100px;
+          min-width: 32px; min-height: 32px;
+          padding: 4px; color: var(--bf-text); background: transparent;
+        }
+        .bloodfy button.stage-button:hover, .bloodfy button.stage-volume-mute:hover {
+          background: color-mix(in srgb, var(--bf-text) 12%, transparent);
+        }
+        .bloodfy button.stage-play {
+          border: 0; border-radius: 100px;
+          min-width: 48px; min-height: 48px;
+          color: var(--bf-stage-ink); background: var(--bf-stage-accent);
+        }
+        .bloodfy button.stage-play:hover { background: color-mix(in srgb, var(--bf-stage-accent) 85%, white); }
+        .bloodfy .stage-volume-edge { min-width: 26px; min-height: 248px; }
+        .bloodfy .stage-volume {
+          margin: 0 12px 0 9px;
+          padding: 13px 10px 8px;
+          border-radius: 34px 29px 30px 26px;
+          background: color-mix(in srgb, var(--bf-stage-base) 72%, var(--bf-raised));
+          box-shadow: 0 3px 16px #0004;
+        }
+        .bloodfy .stage-volume-value { font-variant-numeric: tabular-nums; font-weight: 680; }
+        .bloodfy .stage-volume-scale { padding: 0 5px; }
+        .bloodfy .stage-volume-scale trough {
+          min-height: 141px; min-width: 19px; border-radius: 14px;
+          background: color-mix(in srgb, var(--bf-text) 14%, transparent);
+        }
+        .bloodfy .stage-volume-scale highlight {
+          min-width: 19px; border-radius: 14px; background: var(--bf-stage-accent);
+        }
+        .bloodfy .stage-volume-scale slider {
+          min-width: 15px; min-height: 10px; border: 0;
+          border-radius: 14px; background: var(--bf-text);
+        }
+        .bloodfy .stage-volume.stage-muted highlight { background: transparent; }
+        .bloodfy .stage-reduced { --bf-motion: 0ms; }
+        .bloodfy .stage-page button:focus-visible, .bloodfy .stage-page scale:focus-visible,
+        .bloodfy .stage-scroll:focus-visible { outline: 2px solid var(--bf-stage-accent); outline-offset: 3px; }
+        @keyframes stage-arrival-a { from { opacity: 0.62; } to { opacity: 1; } }
+        @keyframes stage-arrival-b { from { opacity: 0.62; } to { opacity: 1; } }
+        .bloodfy .stage-arrive-a { animation: stage-arrival-a var(--bf-motion) ease-out; }
+        .bloodfy .stage-arrive-b { animation: stage-arrival-b var(--bf-motion) ease-out; }
         @keyframes route-in-a { from { opacity: var(--bf-route-start); } to { opacity: 1; } }
         @keyframes route-in-b { from { opacity: var(--bf-route-start); } to { opacity: 1; } }
         .bloodfy .route-enter-a { animation: route-in-a var(--bf-motion) ease-out; }

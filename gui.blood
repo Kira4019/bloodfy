@@ -3,6 +3,9 @@ namespace bloodfy
 @derive(Copy)
 priv struct Ui {
     window: u64
+    stack: u64
+    shell: u64
+    stage: Fullscreen
     queue: u64
     provider: u64
     brand: u64
@@ -24,13 +27,18 @@ priv struct Ui {
     heart: u64
     play: u64
     shuffle: u64
+    previous: u64
+    next: u64
     repeat: u64
     position: u64
     elapsed: u64
     duration: u64
     volume: u64
     mute: u64
-    extras: u64
+    deck_tools: u64
+    lyrics_button: u64
+    devices_button: u64
+    fullscreen_button: u64
     queue_button: u64
     detail: u64 = 0
     key: u64 = 0
@@ -43,7 +51,7 @@ priv struct Ui {
     gains: [u64; 10] = [0; 10]
 }
 
-priv fn create_ui(prefs: Preferences) -> Ui needs { Gtk, Canvas } {
+priv fn create_ui(prefs: Preferences) -> Ui needs { Gtk, Canvas, std.Unsafe } {
     let window = Gtk.window()
     let queue = Gtk.queue()
     Gtk.title(window, c"Bloodfy")
@@ -76,7 +84,13 @@ priv fn create_ui(prefs: Preferences) -> Ui needs { Gtk, Canvas } {
     Gtk.append(header, controls)
 
     let root = col(0, 0, "shell")
-    Gtk.root(window, root)
+    let stack = Gtk.stack()
+    Gtk.stack_homogeneous_x(stack, 0)
+    Gtk.stack_homogeneous_y(stack, 0)
+    let _ = Gtk.stack_add(stack, root)
+    let stage = create_fullscreen(window, queue)
+    let _ = Gtk.stack_add(stack, stage.page)
+    Gtk.root(window, stack)
     let banner = row(root, 8, "notice")
     let message = line(banner, "", "")
     let _ = icon_button(banner, queue, "window-close", "Fechar mensagem", "dismiss", "tight")
@@ -115,10 +129,10 @@ priv fn create_ui(prefs: Preferences) -> Ui needs { Gtk, Canvas } {
     let transport = row(middle, 4, "deck-transport")
     Gtk.align(transport, 3)
     let shuffle = icon_button(transport, queue, "media-playlist-shuffle", "Aleatório  Ctrl+S", "shuffle", "")
-    let _ = icon_button(transport, queue, "media-skip-backward", "Anterior  Ctrl+←", "previous", "")
+    let previous = icon_button(transport, queue, "media-skip-backward", "Anterior  Ctrl+←", "previous", "")
     let play = icon_button(transport, queue, "media-playback-start", "Tocar ou pausar  Espaço", "toggle", "play")
     Gtk.pixels(Gtk.first(play), 20)
-    let _ = icon_button(transport, queue, "media-skip-forward", "Próxima  Ctrl+→", "next", "")
+    let next = icon_button(transport, queue, "media-skip-forward", "Próxima  Ctrl+→", "next", "")
     let repeat = icon_button(transport, queue, "media-playlist-repeat", "Repetição  Ctrl+R", "repeat", "")
     let progress = row(middle, 7, "deck-scrubber")
     let elapsed = label(progress, "0:00", "time")
@@ -132,20 +146,20 @@ priv fn create_ui(prefs: Preferences) -> Ui needs { Gtk, Canvas } {
     Gtk.xalign(duration, 1.0)
     let options = row(deck, 2, "deck-tools")
     Gtk.valign(options, 3)
-    let extras = row(options, 1, "deck-extras")
-    let _ = icon_button(extras, queue, "media-view-subtitles", "Painel de letras", "lyric-panel", "")
-    let _ = icon_button(extras, queue, "audio-speakers", "Dispositivos", "page:devices", "")
+    let lyrics_button = icon_button(options, queue, "media-view-subtitles", "Painel de letras", "lyric-panel", "")
+    let devices_button = icon_button(options, queue, "audio-speakers", "Dispositivos", "page:devices", "")
     let queue_button = icon_button(options, queue, "view-list", "Fila", "drawer", "")
     let mute = icon_button(options, queue, "audio-volume-high", "Silenciar  Ctrl+M", "mute", "")
     let volume = Gtk.slider(0, 0.0, 100.0, 1.0)
     Gtk.request(volume, 84, -1)
     listen(volume, queue, c"value-changed", "volume")
     Gtk.append(options, volume)
-    let _ = icon_button(options, queue, "view-restore", "Alternar miniplayer", "mini", "")
+    let fullscreen_button = icon_button(options, queue, "view-fullscreen", "Tela cheia  F11", "fullscreen", "")
     Ui {
-        window, queue, provider, brand, navigation, menu, back, forward, search, account, sidebar,
-        body, drawer, page, scroll, banner, message, deck, current, heart, play, shuffle,
-        repeat, position, elapsed, duration, volume, mute, extras, queue_button,
+        window, stack, shell: root, stage, queue, provider, brand, navigation, menu, back, forward, search, account, sidebar,
+        body, drawer, page, scroll, banner, message, deck, current, heart, play, shuffle, previous, next,
+        repeat, position, elapsed, duration, volume, mute, deck_tools: options, lyrics_button, devices_button,
+        fullscreen_button, queue_button,
     }
 }
 
@@ -223,9 +237,27 @@ priv fn adjust_ui(app: App) needs { Gtk } {
     Gtk.show(ui.sidebar, flag(!app.tiny && (!app.narrow || !app.drawer)))
     Gtk.show(ui.drawer, flag(app.drawer))
     Gtk.show(ui.scroll, flag(!app.tiny || !app.drawer))
-    Gtk.show(ui.extras, flag(!app.tiny && !app.mini))
-    Gtk.show(ui.volume, flag(!app.tiny && !app.mini))
-    Gtk.show(ui.heart, flag(!app.tiny && !app.mini))
+    let prefs = app.session.preferences
+    let wide = !app.tiny && !app.mini
+    Gtk.show(ui.heart, flag(wide && deck_button_enabled(prefs, "favorite")))
+    Gtk.show(ui.previous, flag(deck_button_enabled(prefs, "previous")))
+    Gtk.show(ui.next, flag(deck_button_enabled(prefs, "next")))
+    Gtk.show(ui.shuffle, flag(deck_button_enabled(prefs, "shuffle")))
+    Gtk.show(ui.repeat, flag(deck_button_enabled(prefs, "repeat")))
+    let tools = [
+        (ui.lyrics_button, wide && deck_button_enabled(prefs, "lyrics")),
+        (ui.devices_button, wide && deck_button_enabled(prefs, "devices")),
+        (ui.queue_button, deck_button_enabled(prefs, "queue")),
+        (ui.mute, deck_button_enabled(prefs, "mute")),
+        (ui.volume, wide && deck_button_enabled(prefs, "volume")),
+        (ui.fullscreen_button, deck_button_enabled(prefs, "fullscreen")),
+    ]
+    let has_tools = false
+    for (widget, visible) in tools {
+        Gtk.show(widget, flag(visible))
+        has_tools = has_tools || visible
+    }
+    Gtk.show(ui.deck_tools, flag(has_tools))
     Gtk.expand(ui.brand, flag(app.mini))
     Gtk.request(ui.brand, if app.tiny { 114 } else { 172 }, -1)
     Gtk.request(ui.current, if app.mini { 144 } else if app.tiny { 151 } else { 202 }, -1)
